@@ -23,7 +23,32 @@ export const BRIDGE_PORT = 39115;
  * 之前各处写 25s / 30s / 60s / 120s，全都大于 20s，
  * 于是「声明的超时」永远不生效，真正的上限只有这一个。
  */
-export const BRIDGE_TASK_TIMEOUT_MS = 20_000;
+/**
+ * 单次「结果窗口」的时长（毫秒）。
+ *
+ * ⚠️ 它不是「任务必须 20 秒完成」的业务时限 —— 是**单次往返**的等待窗口：
+ *    任务发出 → 扩展执行 → 结果回来，全算一个窗口。
+ *    窗口耗尽只说明「这个窗口没等到结果」，**不代表任务失败**（结果可能还在路上）。
+ *
+ * 长任务靠「多窗口」收集（见 BRIDGE_RESULT_WINDOWS），而不是调大这个数 ——
+ * 调大它会让「扩展死了」这种故障也要等更久才被发现。
+ * （可用环境变量覆盖，测试时把它调小来模拟慢任务。）
+ */
+export const BRIDGE_TASK_TIMEOUT_MS = Number(process.env.MISHU_BRIDGE_TASK_TIMEOUT_MS ?? 20_000);
+
+/**
+ * 一个任务最多用**几个窗口**收集结果（默认 3）。
+ *
+ * 机制：任务只**派发一次**；第一个窗口没等到结果时，客户端接着开下一个窗口
+ * 向宿主**取同一个 taskId 的结果**（绝不重发任务 —— 写操作重发就是双发）。
+ * 扩展干完活把结果 POST 回来，落进宿主的「迟到信箱」，任何一个在等的窗口都能取走。
+ *
+ * 全部窗口耗尽才报「任务超时（扩展未响应）」—— 错误文案与旧版一致。
+ */
+export const BRIDGE_RESULT_WINDOWS = Math.max(1, Number(process.env.MISHU_BRIDGE_RESULT_WINDOWS ?? 3));
+
+/** 迟到结果在信箱里的保留时长（窗口超时后扩展才回的结果，留一会儿给后续窗口取） */
+const LATE_RESULT_TTL_MS = 10 * 60_000;
 
 /**
  * zhipin 接口的调用间隔（毫秒）—— **按接口分档**。
@@ -118,6 +143,12 @@ export class CookieBridge {
   private pendingTasks: Array<{ taskId: string; task: any }> = [];
   /** 等待扩展回传结果的任务 → 挂起的 HTTP 响应 */
   private pendingResults = new Map<string, import('node:http').ServerResponse>();
+  /**
+   * 迟到结果信箱：窗口超时后扩展才 POST 回来的结果暂存于此。
+   * 任何一个后续窗口（GET /result/:taskId）都能从这里取走。
+   */
+  private lateResults = new Map<string, { payload: any; at: number }>();
+  private lateSweeper: NodeJS.Timeout | null = null;
   private latest: PlainCookie[] = [];
   private lastUpdate = 0;
   /** 扩展最近一次来长轮询的时间 —— 判断「扩展是否连着」要看它，不是看 cookie */
@@ -130,6 +161,24 @@ export class CookieBridge {
   /** 注册停机回调：桥接只提供通道，退出策略归调用方 */
   registerShutdown(fn: () => Promise<void>): void {
     this.shutdownFn = fn;
+  }
+
+  /**
+   * 结果送达 —— 有窗口在等就直接回给它；没有就落进迟到信箱。
+   *
+   * 「没人在等」最常见的原因：等待窗口刚超时（504 已发），扩展这才把结果
+   * POST 回来。以前这个结果会被直接丢掉（调用方永远拿不到，但任务其实干完了）；
+   * 现在存进信箱，客户端的下一个窗口来取。
+   */
+  private deliverResult(taskId: string, payload: any): void {
+    const pending = this.pendingResults.get(taskId);
+    if (pending) {
+      this.pendingResults.delete(taskId);
+      pending.writeHead(200, { 'Content-Type': 'application/json' });
+      pending.end(JSON.stringify(payload));
+      return;
+    }
+    this.lateResults.set(taskId, { payload, at: Date.now() });
   }
 
   /** 最近一次收到 cookie 的时间 */
@@ -169,14 +218,9 @@ export class CookieBridge {
             this.latest = cookies;
             this.lastUpdate = Date.now();
 
-            // 如果这是一个任务的结果，写回等待中的调用方
+            // 如果这是一个任务的结果，写回等待中的调用方（或落进迟到信箱）
             if (data.taskId) {
-              const pending = this.pendingResults.get(data.taskId);
-              if (pending) {
-                this.pendingResults.delete(data.taskId);
-                pending.writeHead(200, { 'Content-Type': 'application/json' });
-                pending.end(JSON.stringify({ cookies }));
-              }
+              this.deliverResult(String(data.taskId), { cookies });
             }
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end('{"ok":true}');
@@ -201,21 +245,41 @@ export class CookieBridge {
         let body = '';
         req.on('data', (c) => (body += c));
         req.on('end', () => {
-          const pending = this.pendingResults.get(taskId);
-          if (pending) {
-            this.pendingResults.delete(taskId);
-            let payload: any;
-            try {
-              payload = JSON.parse(body || '{}');
-            } catch {
-              payload = { raw: body };
-            }
-            pending.writeHead(200, { 'Content-Type': 'application/json' });
-            pending.end(JSON.stringify(payload));
+          let payload: any;
+          try {
+            payload = JSON.parse(body || '{}');
+          } catch {
+            payload = { raw: body };
           }
+          this.deliverResult(taskId, payload);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end('{"ok":true}');
         });
+        return;
+      }
+
+      // 客户端取结果 —— 第一个窗口超时后，接着开新窗口等**同一个 taskId** 的结果。
+      // （任务绝不重发：写操作重发就是双发。这里只取，不派发。）
+      if (req.method === 'GET' && url.pathname.startsWith('/result/')) {
+        const taskId = url.pathname.slice('/result/'.length);
+        const hit = this.lateResults.get(taskId);
+        if (hit) {
+          this.lateResults.delete(taskId);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(hit.payload));
+          return;
+        }
+        // 还没有结果 —— 挂一个窗口，结果一到（deliverResult）就送达
+        const timer = setTimeout(() => {
+          this.pendingResults.delete(taskId);
+          res.writeHead(504, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: '结果等待超时', taskId }));
+        }, BRIDGE_TASK_TIMEOUT_MS);
+        res.on('close', () => {
+          clearTimeout(timer);
+          this.pendingResults.delete(taskId);
+        });
+        this.pendingResults.set(taskId, res);
         return;
       }
 
@@ -230,14 +294,21 @@ export class CookieBridge {
           } catch {
             /* ignore */
           }
-          const taskId = randomUUID();
+          // 客户端可以自带 taskId（多窗口取结果要认领同一个任务）。
+          // 不带就生成 —— 旧客户端行为完全不变。
+          let taskId = randomUUID();
+          if (task && typeof task.taskId === 'string' && /^[0-9a-f-]{8,}$/i.test(task.taskId)) {
+            taskId = task.taskId;
+            delete task.taskId; // 内部字段，不带给扩展
+          }
 
           // 【顺序很重要】必须先登记 pendingResults，再把任务推给扩展 ——
           // 否则扩展可能瞬间就把结果 POST 回来，而此时还没登记，结果就丢了。
           const timer = setTimeout(() => {
             this.pendingResults.delete(taskId);
             res.writeHead(504, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: false, error: '任务超时（扩展未响应）' }));
+            // 把 taskId 带回去 —— 客户端拿它开下一个窗口取结果
+            res.end(JSON.stringify({ ok: false, error: '任务超时（扩展未响应）', taskId }));
           }, BRIDGE_TASK_TIMEOUT_MS);
           // 客户端提前断开（超时/abort）时，除了清定时器，还要把挂起的响应从表里摘掉 ——
           // 只 clearTimeout 会让这条记录永远留在 Map 里，连同它持有的 socket。
@@ -370,6 +441,15 @@ export class CookieBridge {
       console.error('[bridge] 端口已被其它进程占用，改为向现有桥接读取 cookie');
       return;
     }
+
+    // 迟到信箱的清扫：没人来取的结果留 TTL 后扔掉，防止无限膨胀
+    this.lateSweeper = setInterval(() => {
+      const cutoff = Date.now() - LATE_RESULT_TTL_MS;
+      for (const [k, v] of this.lateResults) {
+        if (v.at < cutoff) this.lateResults.delete(k);
+      }
+    }, 60_000);
+    this.lateSweeper.unref?.();
   }
 
   /** 远程模式下向宿主取缓存 cookie */
@@ -405,19 +485,38 @@ export class CookieBridge {
   }
 
   /**
-   * 派发一个任务给扩展并等待结果。
+   * 派发一个任务给扩展并等待结果 —— **多窗口收集**。
+   *
+   * 任务只**派发一次**；第一个窗口（默认 20s）没等到结果时，接着开下一个窗口
+   * 取**同一个 taskId** 的结果（GET /result/:taskId），最多 BRIDGE_RESULT_WINDOWS 个窗口。
+   * 扩展干完活把结果 POST 回宿主，落进「迟到信箱」，任何一个在等的窗口都能取走。
+   *
+   * 兼容性：
+   *   · 快任务：结果在第一个窗口内回来，行为与旧版完全一致
+   *   · 旧宿主（没有 GET /result 路由）：第二窗口收到 404 → 立刻按旧错误返回
+   *   · 扩展断线（/status connected=false）：不再多等 —— 多窗口是为「任务慢」
+   *     准备的，不是为「扩展死了」准备的
+   *
    * 任务类型：
    *   {kind:'cookies'}          → 扩展回传 cookie 明文
    *   {kind:'api', url, ...}    → 扩展转给页面里的 content script 去发请求
    */
-  async runTask(task: any, timeoutMs = BRIDGE_TASK_TIMEOUT_MS + 5_000): Promise<any> {
-    // 本地与远程统一走 HTTP /task，宿主负责派发给扩展并回传结果
-    const send = async () => {
+  async runTask(
+    task: any,
+    timeoutMs = BRIDGE_RESULT_WINDOWS * (BRIDGE_TASK_TIMEOUT_MS + 5_000),
+  ): Promise<any> {
+    const windowMs = BRIDGE_TASK_TIMEOUT_MS + 5_000;
+    // 申请等多久 → 给多少个窗口（上限 BRIDGE_RESULT_WINDOWS，默认 3）
+    const windows = Math.max(1, Math.min(BRIDGE_RESULT_WINDOWS, Math.ceil(timeoutMs / windowMs)));
+    const taskId = randomUUID();
+
+    /** 派发任务（一次）。结果没赶上这个窗口也不重发 —— 写操作重发就是双发。 */
+    const dispatchOnce = async (): Promise<any> => {
       const res = await fetch(`http://127.0.0.1:${BRIDGE_PORT}/task`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(task),
-        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({ ...task, taskId }),
+        signal: AbortSignal.timeout(windowMs + 5_000),
       });
       const text = await res.text();
       try {
@@ -425,6 +524,52 @@ export class CookieBridge {
       } catch {
         return { ok: false, error: text.slice(0, 200) };
       }
+    };
+
+    /** 开一个「取结果」窗口（只取不派发）。旧宿主没有这个路由 → 404 → 返回 null。 */
+    const collectWindow = async (): Promise<any> => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${BRIDGE_PORT}/result/${taskId}`, {
+          signal: AbortSignal.timeout(windowMs + 5_000),
+        });
+        if (res.status === 404) return null;
+        const text = await res.text();
+        try {
+          return JSON.parse(text);
+        } catch {
+          return { ok: false, error: text.slice(0, 200) };
+        }
+      } catch {
+        // 网络抖动 / 中断 —— 当作这个窗口没等到
+        return { ok: false, error: '任务超时（扩展未响应）', taskId };
+      }
+    };
+
+    // 本地与远程统一走 HTTP /task，宿主负责派发给扩展并回传结果
+    const send = async () => {
+      let out: any;
+      try {
+        out = await dispatchOnce();
+      } catch {
+        // 连派发请求本身都没成（网络断）—— 也给取结果窗口一次机会，
+        // 任务可能已经到达宿主了
+        out = { ok: false, error: '任务超时（扩展未响应）', taskId };
+      }
+      for (let w = 2; w <= windows; w++) {
+        // 只有「超时」才值得再开窗口；别的错误（参数错/未知任务）等再久也没用
+        if (out?.ok !== false || !out?.taskId || !/超时/.test(String(out.error ?? ''))) break;
+        // 扩展断线 → 别等了
+        const st = await bridgeStatus().catch(() => null);
+        if (st && !st.connected) break;
+        const next = await collectWindow();
+        if (next === null) break; // 旧宿主，没有取结果的路由
+        out = next;
+      }
+      // 全部窗口耗尽 —— 错误文案与旧版保持一致（调用方可能在按文案匹配）
+      if (out?.ok === false && /超时/.test(String(out.error ?? ''))) {
+        out = { ...out, error: '任务超时（扩展未响应）' };
+      }
+      return out;
     };
 
     // zhipin 接口的**全局限速** —— 所有 api 请求排队，最小间隔 API_MIN_GAP_MS。
@@ -500,15 +645,14 @@ export class CookieBridge {
             this.lastUpdate = s.lastUpdate;
             return s.cookies;
           }
-          // 缓存太旧（扩展空闲时不回传 cookie，lastUpdate 会变旧）：
-          // 走宿主派一次实时采集，否则会拿着过期 cookie 请求 → 被判「未登录」
-          if (s.cookies.length) {
-            const payload = await this.runTask({ kind: 'cookies' }, Math.max(2000, deadline - Date.now()));
-            if (payload?.cookies?.length) {
-              this.latest = payload.cookies;
-              this.lastUpdate = Date.now();
-              return payload.cookies as PlainCookie[];
-            }
+          // 缓存太旧**或为空**（扩展只在 boot 时主动推一次 cookie，之后只回任务结果 ——
+          // 桥接刚重启而扩展没重启时缓存就是空的，不派任务就永远等不到）：
+          // 走宿主派一次实时采集，否则会拿着过期/空 cookie 请求 → 被判「未登录」
+          const payload = await this.runTask({ kind: 'cookies' }, Math.max(2000, deadline - Date.now()));
+          if (payload?.cookies?.length) {
+            this.latest = payload.cookies;
+            this.lastUpdate = Date.now();
+            return payload.cookies as PlainCookie[];
           }
         } catch {
           /* 宿主可能刚启动 */
@@ -536,6 +680,11 @@ export class CookieBridge {
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
+    if (this.lateSweeper) {
+      clearInterval(this.lateSweeper);
+      this.lateSweeper = null;
+    }
+    this.lateResults.clear();
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
       // close() 只停收新连接，**不掐断已有的** ——
