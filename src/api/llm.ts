@@ -205,6 +205,139 @@ async function chatOnce(
   };
 }
 
+/* ---------------- 工具调用（agent 用） ---------------- */
+
+/**
+ * 工具的声明（OpenAI 兼容的 function calling 格式）。
+ *
+ * 为什么要自己定义一份而不是复用别处的类型：`chat()` 那套是「一问一答」，
+ * 没有工具、没有多轮 —— agent 主循环需要的是另一套形状。
+ * 两套并存，互不影响。
+ */
+export interface ToolSpec {
+  name: string;
+  description: string;
+  /** JSON Schema 描述参数 */
+  parameters: Record<string, unknown>;
+}
+
+export interface LlmToolCall {
+  id: string;
+  name: string;
+  /** 已解析的参数（解析失败时是 {}，错误信息在 parseError 里） */
+  arguments: any;
+  parseError?: string;
+}
+
+/** 一次对话里的消息（多了 tool 角色与 tool_calls） */
+export interface LlmToolMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  /** assistant 发起工具调用时带 */
+  tool_calls?: {
+    id: string;
+    type: 'function';
+    function: { name: string; arguments: string };
+  }[];
+  /** tool 消息回填时带 */
+  tool_call_id?: string;
+}
+
+interface ChatToolsResponse {
+  choices?: {
+    message?: {
+      content?: string | null;
+      reasoning_content?: string;
+      tool_calls?: {
+        id?: string;
+        type?: string;
+        function?: { name?: string; arguments?: string };
+      }[];
+    };
+    finish_reason?: string;
+  }[];
+  error?: { message?: string };
+}
+
+/**
+ * 调一次模型，**带工具**。
+ *
+ * 模型可以不调工具（返回纯文本 = 「我说完了」），也可以调一个或多个。
+ * 多个并行调用的 tool_calls 全部返回 —— 由调用方决定怎么执行
+ * （agent 主循环里我按顺序执行，卡片类工具会阻塞等用户）。
+ *
+ * ⚠️ 参数解析失败**不抛错** —— 把错误塞进 `parseError` 交给调用方，
+ * 因为模型写错参数 JSON 是常事（少个引号、多个逗号），
+ * 直接抛会把整轮对话打断。正确做法是把错误喂回给模型，让它自己改。
+ */
+export async function chatWithTools(
+  cfg: LlmConfig,
+  messages: LlmToolMessage[],
+  tools: ToolSpec[],
+  opts: { signal?: AbortSignal; maxTokens?: number } = {},
+): Promise<{ content: string; toolCalls: LlmToolCall[]; reasoning: string }> {
+  const url = `${cfg.baseUrl}/chat/completions`;
+  const body: Record<string, unknown> = {
+    model: cfg.model,
+    messages,
+    temperature: cfg.temperature ?? 0.4,
+    max_tokens: opts.maxTokens ?? cfg.maxTokens ?? 6000,
+    stream: false,
+  };
+  if (tools.length) {
+    body.tools = tools.map((t) => ({
+      type: 'function',
+      function: { name: t.name, description: t.description, parameters: t.parameters },
+    }));
+    body.tool_choice = 'auto';
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${cfg.apiKey}`,
+    },
+    body: JSON.stringify(body),
+    signal: opts.signal ?? AbortSignal.timeout(cfg.timeoutMs ?? 90_000),
+  });
+
+  const text = await res.text();
+  if (!res.ok) throw new Error(`大模型返回 HTTP ${res.status}：${text.slice(0, 300)}`);
+  let json_: ChatToolsResponse;
+  try {
+    json_ = JSON.parse(text);
+  } catch {
+    throw new Error('大模型返回的不是 JSON：' + text.slice(0, 200));
+  }
+  if (json_.error?.message) throw new Error('大模型报错：' + json_.error.message);
+
+  const msg = json_.choices?.[0]?.message;
+  const calls: LlmToolCall[] = (msg?.tool_calls ?? []).map((c, i) => {
+    const name = String(c?.function?.name ?? '');
+    const rawArgs = String(c?.function?.arguments ?? '{}');
+    let args: any = {};
+    let parseError: string | undefined;
+    try {
+      args = rawArgs.trim() ? JSON.parse(rawArgs) : {};
+    } catch (e) {
+      parseError = `参数不是合法 JSON：${(e as Error).message}`;
+    }
+    return {
+      id: String(c?.id ?? `call_${i}`),
+      name,
+      arguments: args,
+      ...(parseError ? { parseError } : {}),
+    };
+  });
+
+  return {
+    content: String(msg?.content ?? ''),
+    toolCalls: calls,
+    reasoning: String(msg?.reasoning_content ?? ''),
+  };
+}
+
 /**
  * 从模型回复里抠出 JSON。
  *

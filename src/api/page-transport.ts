@@ -158,6 +158,13 @@ export async function runPageFn(
     keep?: boolean;
     /** 直接在指定的标签页里操作 */
     tabId?: number;
+    /**
+     * 页面打开后等多久再执行页面函数（毫秒）。
+     *
+     * ⚠️ **岗位详情页要 5 秒以上** —— 1.5 秒时 JD 还没渲染出来，
+     *    读回来是空的（实测）。
+     */
+    waitMs?: number;
   } = {},
 ): Promise<any> {
   return runTaskChecked(
@@ -171,7 +178,7 @@ export async function runPageFn(
       own: opts.own,
       keep: opts.keep,
       tabId: opts.tabId,
-      waitMs: 1500,
+      waitMs: opts.waitMs ?? 1500,
     },
     opts.timeoutMs ?? BRIDGE_TASK_TIMEOUT_MS + 5_000,
     '页面函数执行',
@@ -202,7 +209,7 @@ export async function runPageFnFull(
       tabId: opts.tabId,
       // 复用已有的标签页时，导航到新地址（而不是新开一个）
       goto: opts.goto,
-      waitMs: 1500,
+      waitMs: opts.waitMs ?? 1500,
     },
     opts.timeoutMs ?? BRIDGE_TASK_TIMEOUT_MS + 5_000,
   );

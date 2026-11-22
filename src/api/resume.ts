@@ -56,6 +56,24 @@ export interface MyProfile {
 const SUMMARY_BLOCKS = ['个人优势'];
 
 /**
+ * 读简历时的选项。
+ *
+ * ⚠️ **默认值必须保持 `readMyProfile()` 不传参时的行为不变** ——
+ *    `npm run greet` 依赖「只取个人优势、取不到就报错」这个语义
+ *    （用户 2026-11-15 定的：简历暂时只要个人优势）。
+ *    agent 需要的是「全都要、缺了如实报告」，所以另开一个模式，
+ *    而不是改默认值。
+ */
+export interface ReadProfileOpts {
+  /**
+   * 摘要怎么算：
+   * - `'personal-advantages'`（默认）：只取「个人优势」，取不到**抛错** —— greet 用这个
+   * - `'none'`：不算摘要，也**不抛错**，缺失的模块由调用方如实报告 —— agent 用这个
+   */
+  summaryMode?: 'personal-advantages' | 'none';
+}
+
+/**
  * 读我的在线简历。
  *
  * ⚠️ **等状态，不等时长**：简历页是 SPA，页面加载完 ≠ 内容渲染好了。
@@ -64,7 +82,7 @@ const SUMMARY_BLOCKS = ['个人优势'];
  *
  * 复用同一个标签页重试（不每读一次就开一个新页）。
  */
-export async function readMyProfile(): Promise<MyProfile> {
+export async function readMyProfile(opts: ReadProfileOpts = {}): Promise<MyProfile> {
   const deadline = Date.now() + 15_000;
   let tabId: number | null = null;
   let r: any = null;
@@ -140,14 +158,21 @@ export async function readMyProfile(): Promise<MyProfile> {
   // ⚠️ 个人优势读不到时**宁可报错**，也不退回用全部块 ——
   //    全部块里含工作经历和项目经历，而用户明确要求这两块不进当前工作流
   //    （工作经历他之后要重新包装）。宁停一轮，也不要偷偷换个输入源。
-  const picked = blocks.filter((b) => SUMMARY_BLOCKS.includes(b.title));
-  if (!picked.length) {
-    throw new Error(
-      `简历里没读到「${SUMMARY_BLOCKS.join('/')}」这一块（页面可能改版了）—— ` +
-      `读到的块有：${blocks.map((b) => b.title).join('、') || '(空)'}`,
-    );
+  //
+  // ⚠️ `summaryMode: 'none'` 是给 agent 用的旁路 —— 它要「全部模块 + 缺失如实报告」，
+  //    不该在这里因为「个人优势缺失」整个失败掉。
+  const summaryMode = opts.summaryMode ?? 'personal-advantages';
+  let summary = '';
+  if (summaryMode === 'personal-advantages') {
+    const picked = blocks.filter((b) => SUMMARY_BLOCKS.includes(b.title));
+    if (!picked.length) {
+      throw new Error(
+        `简历里没读到「${SUMMARY_BLOCKS.join('/')}」这一块（页面可能改版了）—— ` +
+        `读到的块有：${blocks.map((b) => b.title).join('、') || '(空)'}`,
+      );
+    }
+    summary = picked.map((b) => `【${b.title}】${b.text}`).join('\n');
   }
-  const summary = picked.map((b) => `【${b.title}】${b.text}`).join('\n');
 
   return {
     name,
