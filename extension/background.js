@@ -728,6 +728,554 @@ async function domActions(actions) {
 }
 
 /**
+ * 通用页面探索 —— 对**任意**页面都dump四样东西：
+ *   ① 这个页面实际调了哪些接口（performance 里的 /wapi/ 请求）
+ *   ② 页面上有哪些链接（导航 + 内容链接）
+ *   ③ 可见文本
+ *   ④ 一些关键元素的计数（行数、卡片数…）
+ *
+ * 用途：**摸清 zhipin 上到底有哪些数据面**。
+ * 接口清单从 performance 拿最准 —— 那是页面自己真实发出去的请求，
+ * 比我猜路径靠谱（猜到的多半 404）。
+ */
+function explorePage() {
+  const txt = (e) => ((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+
+  // ① 页面真实调过的接口
+  const apis = [];
+  try {
+    for (const e of performance.getEntriesByType('resource')) {
+      const u = e.name || '';
+      if (u.includes('/wapi/')) {
+        const p = u.replace(/^https?:\/\/[^/]+/, '');
+        if (!apis.includes(p)) apis.push(p);
+      }
+    }
+  } catch {
+    /* performance 取不到就当没有 */
+  }
+
+  // ② 链接（去重，保留文本）
+  const links = [];
+  const seen = new Set();
+  for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+    const href = a.href || '';
+    const t = txt(a).slice(0, 40);
+    if (!href || href.startsWith('javascript')) continue;
+    const key = href.split('?')[0];
+    if (seen.has(key)) continue;
+    seen.add(key);
+    links.push({ text: t, href: href.replace(/^https?:\/\/[^/]+/, '').slice(0, 160) });
+  }
+
+  // ③ 可见文本
+  const body = txt(document.body).slice(0, 3000);
+
+  // ④ 一些「这个页面上有多少条记录」的关键计数 —— 用来判断数据量
+  const counts = {};
+  const sels = {
+    列表行: 'li',
+    卡片: '[class*="card"]',
+    职位条目: '[class*="job-item"], [class*="job-card"], [class*="job-list"] > *',
+    会话行: '.friend-content, [class*="chat-item"]',
+    链接: 'a',
+    按钮: 'button',
+    表单项: 'input, textarea, select',
+    头像: '[class*="avatar"], img',
+    标签: '[class*="tag"], [class*="label"]',
+  };
+  for (const k of Object.keys(sels)) {
+    try {
+      counts[k] = document.querySelectorAll(sels[k]).length;
+    } catch {
+      counts[k] = -1;
+    }
+  }
+
+  return {
+    url: location.href,
+    title: document.title,
+    apis: apis.slice(0, 60),
+    links: links.slice(0, 80),
+    text: body,
+    counts,
+  };
+}
+
+/**
+ * 深度转储 —— 「人眼在这个页面上能看到什么」的完整清单。
+ *
+ * 比 explorePage 细得多，分四块：
+ *   ① **区域**：页面被切成哪些区块（标题 + 容器 class + 内容量）
+ *   ② **条目**：重复出现的卡片（职位卡）逐个的全字段
+ *   ③ **交互**：所有能点的元素（按钮/tab/筛选/输入框）+ 它们的文案与目标
+ *   ④ **状态**：带数字的徽标、红点、当前城市/职位这类「页面状态」
+ *
+ * 用途：搞清楚一个页面上**到底能拿到多少信息** —— 这决定 agent 的思考范围。
+ */
+function deepDumpPage() {
+  const txt = (e) => ((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const cls = (e) => String((e && e.className) || '').replace(/\s+/g, ' ').slice(0, 100);
+  const abs = (h) => {
+    try {
+      return new URL(h, location.href).pathname + new URL(h, location.href).search;
+    } catch {
+      return String(h || '').slice(0, 200);
+    }
+  };
+
+  /* ── ① 区域 ── */
+  const sections = [];
+  const seenSec = new Set();
+  const headSel = 'h1,h2,h3,h4,[class*="title"],[class*="Title"],[class*="module"],[class*="Module"],[class*="block"],[class*="panel"]';
+  for (const el of Array.from(document.querySelectorAll(headSel))) {
+    const t = txt(el);
+    if (!t || t.length > 40) continue;
+    let p = el.parentElement;
+    let container = null;
+    for (let i = 0; i < 7 && p && p !== document.body; i++) {
+      const len = (p.innerText || '').length;
+      if (len > 150 && len < 60000) {
+        container = p;
+        break;
+      }
+      p = p.parentElement;
+    }
+    if (!container) continue;
+    const key = t + '|' + cls(container);
+    if (seenSec.has(key)) continue;
+    seenSec.add(key);
+    sections.push({
+      标题: t,
+      容器class: cls(container),
+      文本量: (container.innerText || '').length,
+      元素数: container.querySelectorAll('*').length,
+      片段: (container.innerText || '').replace(/\n+/g, ' | ').slice(0, 600),
+    });
+  }
+
+  /* ── ② 职位卡片（页面里所有指向 job_detail 的链接，逐个挖出卡片全文） ── */
+  const jobs = [];
+  const seenJob = new Set();
+  for (const a of Array.from(document.querySelectorAll('a[href*="/job_detail/"]'))) {
+    const href = a.getAttribute('href') || '';
+    if (seenJob.has(href)) continue;
+    seenJob.add(href);
+    let c = a;
+    for (let i = 0; i < 6 && c.parentElement; i++) {
+      c = c.parentElement;
+      if ((c.innerText || '').length > 50) break;
+    }
+    const imgs = Array.from(c.querySelectorAll('img'))
+      .map((i) => i.getAttribute('src') || '')
+      .filter((s) => s && !s.startsWith('data:'))
+      .slice(0, 2);
+    jobs.push({
+      链接: abs(href),
+      全文: txt(c).slice(0, 400),
+      行数: (c.innerText || '').split('\n').filter((x) => x.trim()).slice(0, 12),
+      图片: imgs,
+    });
+    if (jobs.length >= 40) break;
+  }
+
+  /* ── ③ 交互元素 ── */
+  const inter = [];
+  const seenIn = new Set();
+  const inSel =
+    'button,a,[role="button"],[class*="tab"],[class*="Tab"],[class*="filter"],[class*="Filter"],[class*="switch"],[class*="Switch"],[class*="btn"],[class*="Btn"],[class*="more"],[class*="More"],input,select,textarea,[class*="card"],[class*="banner"]';
+  for (const el of Array.from(document.querySelectorAll(inSel))) {
+    const t = txt(el).slice(0, 40);
+    const c = cls(el);
+    const href = el.getAttribute && el.getAttribute('href');
+    const ph = el.getAttribute && el.getAttribute('placeholder');
+    const type = el.getAttribute && el.getAttribute('type');
+    if (!t && !href && !ph) continue;
+    const key = t + '|' + c + '|' + (href || '');
+    if (seenIn.has(key)) continue;
+    seenIn.add(key);
+    inter.push({
+      标签: el.tagName,
+      文案: t,
+      class: c,
+      href: href ? abs(href) : undefined,
+      placeholder: ph || undefined,
+      type: type || undefined,
+      可见: !!(el.offsetParent || el.getClientRects().length),
+    });
+    if (inter.length >= 220) break;
+  }
+
+  /* ── ④ 状态徽标 / 数字 ── */
+  const badges = [];
+  for (const el of Array.from(document.querySelectorAll('*'))) {
+    if (el.children.length) continue;
+    const t = (el.textContent || '').trim();
+    if (!t || t.length > 12) continue;
+    if (!/^\d{1,4}$/.test(t)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;
+    badges.push({ 数字: t, class: cls(el), 父class: cls(el.parentElement) });
+    if (badges.length >= 40) break;
+  }
+
+  /* ── ⑤ 全量链接（人眼能点的全部出口） ── */
+  const links = [];
+  const seenL = new Set();
+  for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+    const href = a.getAttribute('href') || '';
+    if (!href || href.startsWith('javascript') || href.startsWith('#')) continue;
+    const t = txt(a).slice(0, 40);
+    const key = abs(href);
+    if (seenL.has(key)) continue;
+    seenL.add(key);
+    links.push({ 文案: t, 链接: key });
+  }
+
+  return {
+    url: location.href,
+    title: document.title,
+    区域: sections,
+    职位卡: jobs,
+    交互: inter,
+    徽标: badges,
+    全部链接: links,
+    正文: (document.body.innerText || '').replace(/\n{3,}/g, '\n\n').slice(0, 20000),
+  };
+}
+
+/**
+ * 首页/列表页的深度转储 —— 比 deepDumpPage 多两块：
+ *   ⑥ **公司卡片**（推荐位里的公司卡，href 指向 /gongsi/）
+ *   ⑦ **下拉菜单**（hover 才展开，静态 DOM 里看不到 —— 必须真的去 hover）
+ *
+ * ⚠️ 完全自包含：executeScript 只序列化函数自己的源码，
+ *    引用任何模块级 helper 都是 ReferenceError → Chrome 静默返回 null。
+ */
+async function deepDump2Page() {
+  const txt = (e) => ((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const cls = (e) => String((e && e.className) || '').replace(/\s+/g, ' ').slice(0, 100);
+  const abs = (h) => {
+    try {
+      return new URL(h, location.href).pathname + new URL(h, location.url).search;
+    } catch {
+      return String(h || '').slice(0, 200);
+    }
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /* ── ⑥ 公司卡片 ── */
+  const brands = [];
+  const seenB = new Set();
+  for (const a of Array.from(document.querySelectorAll('a[href*="/gongsi/"]'))) {
+    const href = a.getAttribute('href') || '';
+    if (seenB.has(href)) continue;
+    seenB.add(href);
+    let c = a;
+    for (let i = 0; i < 6 && c.parentElement; i++) {
+      c = c.parentElement;
+      if ((c.innerText || '').length > 25) break;
+    }
+    brands.push({
+      链接: abs(href),
+      全文: txt(c).slice(0, 300),
+      行: (c.innerText || '').split('\n').filter((x) => x.trim()).slice(0, 10),
+    });
+    if (brands.length >= 25) break;
+  }
+
+  /* ── 输入框 ── */
+  const inputs = Array.from(document.querySelectorAll('input, textarea')).map((i) => ({
+    type: i.getAttribute('type') || i.tagName,
+    placeholder: i.getAttribute('placeholder') || '',
+    value: i.value || '',
+    class: cls(i),
+    name: i.getAttribute('name') || '',
+  }));
+
+  /* ── 隐藏但有内容的容器（下拉/弹层里的静态内容）── */
+  const hiddenTexts = [];
+  for (const el of Array.from(document.querySelectorAll('[class*="menu"],[class*="dropdown"],[class*="panel"],[class*="dialog"],[class*="modal"]'))) {
+    const t = txt(el);
+    if (!t || t.length < 4 || t.length > 400) continue;
+    hiddenTexts.push({ class: cls(el), 文本: t.slice(0, 300) });
+    if (hiddenTexts.length >= 30) break;
+  }
+
+  return {
+    url: location.href,
+    title: document.title,
+    公司卡: brands,
+    下拉菜单: [],
+    输入框: inputs,
+    隐藏容器文本: hiddenTexts,
+  };
+}
+
+/**
+ * 下拉菜单探针 —— 静态 DOM 里看不到 hover 才展开的内容，必须真的去 hover。
+ *
+ * ⚠️ **桥接任务服务端硬上限 20 秒**（含页面加载等待）——
+ *    所以只挑少量触发器，每个只等 200ms。
+ */
+async function hoverDumpPage() {
+  const txt = (e) => ((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const cls = (e) => String((e && e.className) || '').replace(/\s+/g, ' ').slice(0, 100);
+  const abs = (h) => {
+    try {
+      return new URL(h, location.href).pathname + new URL(h, location.href).search;
+    } catch {
+      return String(h || '').slice(0, 200);
+    }
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const sels = [
+    '[class*="personal-center"]',
+    '[class*="nav-user"]',
+    '[class*="nav-msg"]',
+    '[class*="switchover-city"]',
+    '[class*="nav-chat"]',
+    '[class*="header-resume"]',
+  ];
+  const menus = [];
+  const done = new Set();
+
+  for (const sel of sels) {
+    for (const t of Array.from(document.querySelectorAll(sel)).slice(0, 2)) {
+      const key = cls(t);
+      if (done.has(key)) continue;
+      done.add(key);
+
+      const before = new Set(
+        Array.from(document.querySelectorAll('a[href]')).map((a) => a.getAttribute('href') || ''),
+      );
+      for (const ev of ['mouseenter', 'mouseover', 'pointerenter']) {
+        try {
+          t.dispatchEvent(new MouseEvent(ev, { bubbles: true, cancelable: true, view: window }));
+        } catch {
+          /* ignore */
+        }
+      }
+      await sleep(200);
+
+      const fresh = [];
+      for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+        const href = a.getAttribute('href') || '';
+        if (before.has(href)) continue;
+        if (!href || href.startsWith('javascript') || href.startsWith('#')) continue;
+        const r = a.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        fresh.push({ 文案: txt(a).slice(0, 40), 链接: abs(href) });
+        if (fresh.length >= 20) break;
+      }
+      // 展开的容器文字（不只链接）
+      const panels = [];
+      for (const el of Array.from(document.querySelectorAll('[class*="dropdown"],[class*="menu"],[class*="panel"]'))) {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        const t2 = txt(el);
+        if (t2 && t2.length < 500) panels.push({ class: cls(el), 文本: t2.slice(0, 300) });
+        if (panels.length >= 8) break;
+      }
+
+      if (fresh.length || panels.length) {
+        menus.push({
+          触发器: txt(t).slice(0, 30) || cls(t),
+          触发器class: cls(t),
+          新链接: fresh,
+          可见面板: panels,
+        });
+      }
+    }
+  }
+  return { url: location.href, 下拉菜单: menus };
+}
+
+/**
+ * 交互追踪 —— 「点了 A 之后会怎样」。
+ *
+ * 用途：验证页面上那些**只看见存在、没验证过点了去哪**的元素
+ * （「谁看过我」的卡片、个人中心的 tab、「感兴趣」按钮、搜索框…）。
+ * 对 agent 来说，工具的参数形状直接由这些关系决定，猜不得。
+ *
+ * 每一步：定位元素 → 点击 → 等 → 快照（URL/标题/关键文本/链接/按钮）。
+ * ⚠️ 完全自包含：executeScript 只序列化函数自己的源码。
+ */
+async function tracePage(arg) {
+  const steps = (arg && arg.steps) || [];
+  const txt = (e) => ((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const cls = (e) => String((e && e.className) || '').replace(/\s+/g, ' ').slice(0, 70);
+  const abs = (h) => {
+    try {
+      const u = new URL(h, location.href);
+      return u.pathname + u.search;
+    } catch {
+      return String(h || '').slice(0, 200);
+    }
+  };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  /** 按文本找元素：优先叶子节点（没有子元素的），避免命中外层容器 */
+  const findByText = (s) => {
+    const all = Array.from(
+      document.querySelectorAll('a,button,li,span,div,p,label,[role="button"],[class*="tab"]'),
+    );
+    const leaves = all.filter((e) => !Array.from(e.children).some((c) => txt(c) === txt(e)));
+    const hit =
+      leaves.find((e) => txt(e) === s) ||
+      leaves.find((e) => txt(e).includes(s)) ||
+      all.find((e) => txt(e) === s) ||
+      null;
+    return hit;
+  };
+
+  const snap = (label) => {
+    const body = (document.body.innerText || '').replace(/\n{3,}/g, '\n\n');
+    const links = [];
+    const seen = new Set();
+    for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+      const h = abs(a.getAttribute('href'));
+      if (!h || seen.has(h)) continue;
+      seen.add(h);
+      links.push({ 文案: txt(a).slice(0, 34), 链接: h });
+    }
+    const btns = [];
+    const seenB = new Set();
+    for (const el of Array.from(
+      document.querySelectorAll('button,[role="button"],[class*="btn"],[class*="switch"],[class*="tab"]'),
+    )) {
+      const t = txt(el);
+      if (!t || t.length > 26) continue;
+      const k = t + '|' + cls(el);
+      if (seenB.has(k)) continue;
+      seenB.add(k);
+      btns.push({ 文案: t, class: cls(el) });
+      if (btns.length >= 24) break;
+    }
+    return {
+      步骤: label,
+      url: location.href,
+      标题: document.title,
+      关键文本: body.slice(0, 2200),
+      链接: links.slice(0, 28),
+      按钮: btns,
+    };
+  };
+
+  const trace = [snap('起点')];
+  for (const s of steps) {
+    const label = s.描述 || s.文本 || s.选 || '(未命名)';
+
+    /* ── 输入型步骤：填值 + 回车 ── */
+    if (s.输入 !== undefined) {
+      const inp = document.querySelector(s.选 || 'input');
+      if (!inp) {
+        trace.push({ 步骤: label, 错误: '没找到输入框' });
+        continue;
+      }
+      try {
+        inp.focus();
+        inp.value = String(s.输入);
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }),
+        );
+        inp.form && inp.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      } catch {
+        /* ignore */
+      }
+      await sleep(Number(s.等待 || 2000));
+      const si = snap(label);
+      si.输入框 = { 选: s.选 || 'input', 值: String(s.输入) };
+      trace.push(si);
+      continue;
+    }
+
+    let el = null;
+    try {
+      if (s.选) el = document.querySelector(s.选);
+      else if (s.文本) el = findByText(s.文本);
+    } catch {
+      el = null;
+    }
+    if (!el) {
+      trace.push({ 步骤: label, 错误: '没找到元素' });
+      continue;
+    }
+    const before = location.href;
+    try {
+      el.click();
+    } catch {
+      /* ignore */
+    }
+    await sleep(Number(s.等待 || 1200));
+    const snapR = snap(label);
+    snapR.点击前url = before;
+    snapR.目标元素 = { 标签: el.tagName, 文案: txt(el).slice(0, 40), class: cls(el) };
+    trace.push(snapR);
+  }
+  return { 轨迹: trace };
+}
+
+/**
+ * 轻量定点探针 —— 「这个选择器命中的东西是什么」。
+ *
+ * ⚠️ 为什么要有它：deepdump / trace 那两个全页扫描在重页面上
+ *    **会把扩展的 service worker 卡死**（MV3 里长时间 executeScript 阻塞 SW，
+ *    它就响应不了任何新任务，连「列标签页」都超时）。
+ *    所以查具体元素时用这个 —— 只查要的那几个，秒回。
+ *
+ * 用法：arg = { 选: 'css', 文本?: '包含这段文字', 上溯?: 3 }
+ */
+function probeElements(arg) {
+  const a = arg || {};
+  const txt = (e) => ((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const cls = (e) => String((e && e.className) || '').replace(/\s+/g, ' ').slice(0, 120);
+  const abs = (h) => {
+    try {
+      const u = new URL(h, location.href);
+      return u.pathname + u.search;
+    } catch {
+      return String(h || '').slice(0, 200);
+    }
+  };
+
+  let list = [];
+  try {
+    list = Array.from(document.querySelectorAll(a.选 || '*'));
+  } catch {
+    list = [];
+  }
+  if (a.文本) {
+    const t = String(a.文本);
+    list = list.filter((e) => txt(e).includes(t));
+  }
+
+  const out = [];
+  for (const el of list.slice(0, 12)) {
+    const anc = [];
+    let p = el.parentElement;
+    for (let i = 0; i < Number(a.上溯 || 2) && p && p !== document.body; i++) {
+      anc.push({ 标签: p.tagName, class: cls(p), 文本: txt(p).slice(0, 120) });
+      p = p.parentElement;
+    }
+    out.push({
+      标签: el.tagName,
+      文案: txt(el).slice(0, 80),
+      class: cls(el),
+      href: el.getAttribute ? el.getAttribute('href') : null,
+      绝对href: el.getAttribute && el.getAttribute('href') ? abs(el.getAttribute('href')) : null,
+      role: el.getAttribute ? el.getAttribute('role') : null,
+      title: el.getAttribute ? el.getAttribute('title') : null,
+      html: (el.outerHTML || '').slice(0, 500),
+      祖先: anc,
+    });
+  }
+  return { url: location.href, 命中数: list.length, 元素: out };
+}
+
+/**
  * DOM 探针：在页面上下文里读取「未读」相关的页面状态。
  *
  * 用 executeScript({func}) 而不是 content script：
@@ -737,6 +1285,13 @@ async function domActions(actions) {
  */
 async function domProbe(probe) {
   const out = { url: location.href, title: document.title, probe };
+
+  // ⚠️ **这个函数必须保持完全自包含** ——
+  //    executeScript 只序列化「函数自己的源码」，引用任何模块级 helper
+  //    在注入页面里都是 ReferenceError → Chrome 静默返回 null（探针看起来「没反应」）。
+  //    所以 explore / deepdump 要用，走 getPageFn 注册成独立的页面函数，
+  //    **不要在这里加分支去调它们**（加一行就等于把整个 domProbe 弄坏，
+  //    连原来的 unread 探针一起废掉）。
 
   // 等会话列表渲染出来。
   // 消息页是 SPA：HTML 加载完 ≠ 列表有了（要等接口回来 + Vue 渲染）。
@@ -945,6 +1500,20 @@ function getPageFn(name) {
   if (name === 'detail') return { fn: pageDetailTask };
   if (name === 'greet') return { fn: pageSurfaceTask, surface: 'greet' };
   if (name === 'surfaces') return { fn: pageSurfaceTask, surface: 'both' };
+  // 通用页面探索：dump 任意页面的接口清单/链接/文本/元素计数
+  if (name === 'explore') return { fn: explorePage };
+  // 深度转储：dump 任意页面的「人眼所见」（区域/职位卡/交互元素/徽标/链接）
+  if (name === 'deepdump') return { fn: deepDumpPage };
+  // 深度转储 2：加上公司卡片 + 输入框 + 隐藏容器
+  if (name === 'deepdump2') return { fn: deepDump2Page };
+  // 下拉菜单：hover 才展开的内容（单独一个探针 —— 有 20 秒桥接上限）
+  if (name === 'hoverdump') return { fn: hoverDumpPage };
+  // 交互追踪：「点了 A 之后会怎样」（验证只看见存在、没验证过去向的元素）
+  if (name === 'trace') return { fn: tracePage };
+  // 轻量定点探针：查具体元素（重页面不会被卡死）
+  if (name === 'probe2') return { fn: probeElements };
+  // 网络探针：这个页面已经发过哪些接口请求
+  if (name === 'netprobe') return { fn: netProbePage };
   return null;
 }
 
@@ -1277,6 +1846,52 @@ function pageSurfaceTask(arg) {
  *   chat-click 点「立即沟通」（异步点 —— 点了会跳转到消息页，
  *              同步点会让 executeScript 的执行上下文被销毁，结果就丢了）
  */
+/**
+ * 网络探针 —— 读「这个页面已经发过哪些接口请求」。
+ *
+ * 用途：页面文本上看不出背后调了哪个接口时，用它反查。
+ * 手段：`performance.getEntriesByType('resource')` ——
+ *      XHR / fetch 都会作为 resource entry 留下来
+ *      （比 hook fetch 简单，不用往页面里注入代码、也不用改页面行为）。
+ *
+ * ⚠️ **只读已经发过的** —— 探针在页面加载后执行，
+ *    所以只能看到「探针跑之前」发出去的请求。
+ *    想看「点某个 tab 之后才发的」，要点完再探（两步分开跑）。
+ */
+async function netProbePage() {
+  const abs = (h) => {
+    try {
+      const u = new URL(h, location.href);
+      return u.pathname + u.search;
+    } catch {
+      return String(h || '').slice(0, 200);
+    }
+  };
+  let entries = [];
+  try {
+    entries = performance.getEntriesByType('resource') || [];
+  } catch (e) {
+    entries = [];
+  }
+  const apis = [];
+  const seen = new Set();
+  for (const e of entries) {
+    const u = String(e.name || '');
+    if (!/\/(wapi|api)\//.test(u)) continue;
+    const p = abs(u);
+    if (seen.has(p)) continue;
+    seen.add(p);
+    apis.push(p);
+    if (apis.length >= 80) break;
+  }
+  return {
+    url: location.href,
+    title: document.title,
+    总请求数: entries.length,
+    接口: apis,
+  };
+}
+
 function pageDetailTask(arg) {
   const A = arg || {};
   const mode = A.mode || 'scan';
@@ -1290,7 +1905,7 @@ function pageDetailTask(arg) {
     return list[0] || null;
   };
 
-  if (mode === 'scan' || mode === 'chat-click' || mode === 'read') {
+  if (mode === 'scan' || mode === 'chat-click' || mode === 'read' || mode === 'read-full') {
     const banner = document.querySelector('.job-banner');
     const btn = chatBtn();
     out.name = txt(banner && banner.querySelector('.name, .job-name'));
@@ -1339,6 +1954,115 @@ function pageDetailTask(arg) {
     if (mode === 'scan') {
       out.ok = true;
       out.step = 'scan';
+      return out;
+    }
+
+    if (mode === 'read-full') {
+      // 详情页的完整信息面 —— agent 判断「这个岗位怎么样」需要的东西。
+      // ⚠️ **定点取，不做全页扫描**（重页面的全扫会把 SW 卡死）。
+      const info = document.querySelector('.info-primary') || document.querySelector('.job-banner');
+      const q = (root, sel) => (root ? root.querySelector(sel) : null);
+      const qa = (root, sel) => (root ? Array.from(root.querySelectorAll(sel)) : []);
+
+      // 岗位头
+      out.name = txt(q(info, '.name h1') || q(info, '.name') || q(info, 'h1'));
+      out.salary = txt(q(info, '.salary') || q(info, '.badge'));
+      out.city = txt(q(info, '.text-city') || q(info, '.location'));
+      // 「最新」「招聘中」「急聘」这类状态标
+      out.status = qa(info, '.job-status span').map(txt).filter(Boolean).join('/');
+      out.hunter = !!q(info, '.job-medium-icon[alt*="猎头"]') || !!q(info, 'img[alt*="猎头"]');
+      // 经验 / 学历：banner 里那两个独立的短字段
+      const bannerText = txt(info);
+      out.rawBanner = bannerText.slice(0, 400);
+
+      // 福利标签
+      out.welfare = qa(
+        document,
+        '[class*="welfare"] li, [class*="welfare"] span, [class*="benefit"] li, [class*="benefit"] span',
+      )
+        .map(txt)
+        .filter((s) => s && s.length <= 12)
+        .slice(0, 24);
+
+      // HR
+      const boss = document.querySelector('.job-boss-info');
+      // ⚠️ 名字要从 `<h2 class="name">` 里**只取直接文本** ——
+      //   h2 里还嵌着 `<span class="boss-online-tag">在线</span>`，
+      //   直接 innerText 会得到「余先生 在线」（把在线状态混进名字里）。
+      const nameEl = boss && (boss.querySelector('h2.name') || boss.querySelector('.boss-name'));
+      out.bossName = nameEl
+        ? Array.from(nameEl.childNodes)
+            .filter((n) => n.nodeType === 3) // 3 = 纯文本节点（排除里面的 span）
+            .map((n) => n.textContent || '')
+            .join('')
+            .replace(/\s+/g, ' ')
+            .trim()
+        : '';
+      // 在线 ≠ 活跃 —— 分成两个字段，别混
+      out.bossOnline = !!txt(boss && boss.querySelector('.boss-online-tag'));
+      // 头衔：`.boss-info-attr` 的文本是「公司名 · 头衔」→ **最后一段**才是头衔
+      const attr = txt(boss && boss.querySelector('.boss-info-attr'));
+      const segs = attr.split('·').map((s) => s.trim()).filter(Boolean);
+      out.bossTitle = segs.length > 1 ? segs[segs.length - 1] : '';
+      out.bossAttr = attr;
+      out.bossActive = /今日活跃|本周活跃|刚刚活跃|活跃/.test(txt(boss));
+      out.bossAvatar = (q(boss, 'img') || {}).src || '';
+
+      // 公司（**真名** —— 列表里是脱敏的）
+      out.companyName = txt(q(document, '.company-name'));
+      // ⚠️⚠️ **公司名不能用 `document.querySelector('.company-name')`** ——
+      //   实测（2026-11-22）：那个岗位详情页上有 **6 个** `.company-name`：
+      //     ①~⑤ 在「更多职位 / 看过该职位的人还看了」区块（字节跳动、京东物流…）
+      //     ⑥ 在工商信息里（`<LI class="company-name">`）
+      //   `querySelector` 取**第一个** → 拿到的是**完全无关的公司**
+      //   （实测：森旭通用设备的一个岗，报成了「字节跳动」）。
+      //
+      //   **真正的公司简称在 `.sider-company` 里那个 `<a title="公司名">` 上**
+      //   （侧栏「公司基本信息」区块）。
+      const sider = document.querySelector('.sider-company');
+      const siderLink = sider && sider.querySelector('a[title]');
+      out.companyName = String((siderLink && siderLink.getAttribute('title')) || '').trim() ||
+        txt(sider && sider.querySelector('.company-info'));
+      // 工商信息里的公司全称（「公司名称 广东森旭通用设备科技有限公司」）
+      const bizLi = document.querySelector('.level-list .company-name');
+      out.companyFullName = String((bizLi && bizLi.textContent) || '')
+        .replace(/^公司名称\s*/, '')
+        .trim();
+      // 规模 / 阶段 / 行业（「公司基本信息 森旭服务 未融资 100-499人 通用设备 …」）
+      out.companyInfo = txt(sider).replace(/^公司基本信息\s*/, '').slice(0, 160);
+      // 公司介绍正文 —— ⚠️ 原来取的是 `.company-info`，
+      //   而页面上**第一个** `.company-info` 是岗位名+薪资（不是公司信息！）
+      out.companyIntro = txt(
+        document.querySelector('.job-detail-section.job-detail-company .job-sec-text') ||
+          document.querySelector('.job-detail-company .job-sec-text'),
+      ).slice(0, 800);
+      out.companyTag = txt(q(document, '.company-tag') || q(document, '[class*="company-stage"]'));
+
+      // JD（沿用 read 的取法）
+      const sections = Array.from(
+        document.querySelectorAll('.job-sec-text, .job-detail-text, .job-detail-desc'),
+      )
+        .map((el) => {
+          const holder = el.closest('.job-sec, .job-detail-section') || el.parentElement;
+          return { title: txt(holder && holder.querySelector('h3, h4, .job-sec-title, .job-detail-title')), text: txt(el) };
+        })
+        .filter((s) => s.text.length > 0);
+      const jdSection =
+        sections.find((s) => /职位描述|岗位描述|工作职责|职位信息|岗位职责/.test(s.title)) ||
+        sections[0] ||
+        null;
+      out.jd = jdSection ? jdSection.text : '';
+      out.jdTitle = jdSection ? jdSection.title : '';
+      out.jdLen = out.jd.length;
+
+      // 按钮（立即沟通 / 继续沟通）
+      const b = chatBtn();
+      out.btnText = txt(b);
+      out.alreadyTalked = /继续沟通/.test(out.btnText);
+      out.redirectUrl = b ? String(b.getAttribute('redirect-url') || '') : '';
+
+      out.ok = true;
+      out.step = 'read-full';
       return out;
     }
 

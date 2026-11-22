@@ -107,10 +107,26 @@ async function main() {
   // ④ 派「自重载」任务。
   //    扩展要重载时会直接 chrome.runtime.reload()，**故意不回结果** ——
   //    所以这里只等 2.5 秒：回不来就是「正在重载」，等满 12 秒纯属白等。
+  //
+  // ★ **无条件强制重载**（diskMtime 传**未来时间戳**）。
+  //
+  //   为什么不能靠扩展自己判断「磁盘比我新」—— **它判定不了**：
+  //     · selfHash：扩展用 fetch(chrome.runtime.getURL('background.js')) 算，
+  //       在**已解压扩展**模式下读到的就是磁盘那份 → **恒等于**磁盘 hash
+  //       → 两个信号没有一个能反映「内存里跑的是哪一版」
+  //     · SW_START：只是**本次 SW 的启动时刻**（MV3 空闲 30 秒就回收）
+  //       → 反映的是 SW 生命周期，不是代码版本
+  //     · 而 Chrome 对扩展资源有缓存 → **SW 重启 ≠ 重新从磁盘加载**
+  //       （只有 chrome.runtime.reload() 才强制重载）
+  //
+  //   实测（2026-11-22）：改了扩展跑这个脚本，它说「不用重载」，
+  //   但新代码**确实没生效** —— 手动强制 reload 之后才生效。
+  //
+  //   这个脚本的用途本来就是「让扩展跑到磁盘上的代码」→ 无条件 reload 就对了。
   let triggered = false;
   try {
     const r = await bridge.runTask(
-      { kind: 'self-reload', diskMtime: stat.mtimeMs, diskHash },
+      { kind: 'self-reload', diskMtime: Date.now() + 60_000, diskHash },
       2_500,
     );
     if (r?.ok && r?.data?.reloaded === false) {
@@ -128,7 +144,9 @@ async function main() {
     await sleep(500);
     const s2 = await bridgeStatus();
     if (!s2?.connected) continue;
-    const fresh = (s2.swStart ?? 0) > stat.mtimeMs || (s2.selfHash && s2.selfHash === diskHash);
+    // ⚠️ 原来的 `|| selfHash === diskHash` 是**恒真**的（已解压模式下 selfHash
+    //    恒等于磁盘 hash）→ 等于没判。只看 swStart：reload 一定让它变成当前时刻。
+    const fresh = (s2.swStart ?? 0) > stat.mtimeMs;
     if (fresh) {
       console.log('✅ 扩展已重载，跑的是磁盘上的新代码。');
       process.exit(0);
