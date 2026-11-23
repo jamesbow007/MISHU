@@ -65,11 +65,31 @@ export function jobLine(j: Job, index?: number): string {
 
 /** 岗位详情链接 —— 模型拿它去调「看岗位详情」 */
 export function jobLink(j: Job): string {
+  return jobLinkOf(j);
+}
+
+/** 只要有 id 就能拼出链接（搜索结果的缓存项、推荐区的岗位都能用） */
+export function jobLinkOf(j: { jobId: string; securityId?: string; lid?: string }): string {
   const qs = new URLSearchParams();
   if (j.securityId) qs.set('securityId', j.securityId);
   if (j.lid) qs.set('lid', j.lid);
   const q = qs.toString();
   return `https://www.zhipin.com/job_detail/${j.jobId}.html${q ? '?' + q : ''}`;
+}
+
+/**
+ * **短链接** —— 只带 jobId，不带 securityId/lid。
+ *
+ * ⚠️ **为什么要短**（2026-11-23 测试组 B 实测）：
+ *   securityId 每个约 250 字符，一条搜索结果 30 条 → 光链接就占 7500 字符，
+ *   整个结果 17235 字 → 被 MCP 的 6000 字上限**腰斩成 8 条**（22 条看不见）。
+ *   短链接让结果压到 ~5000 字 → 全部可见。
+ *
+ * ✅ **短链接能正常打开详情页**（实测：job_detail/{jobId}.html 不带参数能读到
+ *    岗位名/公司/JD 全文）。
+ */
+export function jobLinkShort(j: { jobId: string }): string {
+  return `https://www.zhipin.com/job_detail/${j.jobId}.html`;
 }
 
 /** 一组岗位 → 一段话 */
@@ -81,7 +101,7 @@ export function jobList(jobs: Job[], opts: { total?: number; hasMore?: boolean; 
   const lines = [head + '：', ''];
   jobs.forEach((j, i) => {
     lines.push(jobLine(j, i + 1));
-    lines.push(`   链接 ${jobLink(j)}`);
+    lines.push(`   链接 ${jobLinkShort(j)}`);
     lines.push('');
   });
   if (opts.note) lines.push(opts.note);

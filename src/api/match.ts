@@ -208,3 +208,153 @@ export async function judgeJobs(
 
   return results;
 }
+
+/* ---------------- 只评分，不写文案 ---------------- */
+
+/**
+ * 批量评分（**不写招呼语**）。
+ *
+ * ★ 为什么要和 `judgeJobs` 分开：
+ *   「给我看匹配度最高的岗位」这种问题**只要分数** ——
+ *   写文案那一半（几百字输出）是纯浪费，而且慢。
+ *   更关键的是：**招呼语不一定由模型写** —— 用户可能在平台上设置过
+ *   自动招呼语（`greeting.enabled=true`），点「立即沟通」平台自己就把
+ *   那条固定语发出去了，模型写的根本用不上。
+ *
+ * ⚠️ **不动 `judgeJobs`** —— greet 的生产路径依赖它的提示词和输出形状
+ *    （判断 + 文案在一次调用里），这条红线不碰。
+ */
+const SCORE_SYSTEM_PROMPT = `你是一位资深求职顾问。你的任务只有一件：判断岗位是否值得我投。
+
+判断规则：
+- 只根据「我的简历」和「岗位JD」的实质匹配度判断，不要看大厂光环、不要看岗位名好不好听。
+- worth=true 的条件：JD 里的核心技术栈，职责或要求，和我简历中内容有**实质交集**（不是只沾边）。
+- score 是 0~100 的匹配分，worth=true 的岗位给 60~100，false 的给 0~59。
+- reason 是一句话理由，说清交集（或没有交集）在哪。
+
+只输出 JSON，不要任何解释文字。格式：
+{"results":[{"jobId":"...","worth":true,"score":85,"reason":"一句话理由"}]}`;
+
+export interface Score {
+  jobId: string;
+  worth: boolean;
+  score: number;
+  reason: string;
+  error?: string;
+}
+
+/** 批量评分。jobs 每条都要带 `jd`（没 JD 判断不了）。 */
+export async function scoreJobs(
+  cfg: LlmConfig,
+  profileSummary: string,
+  jobs: (Job & { jd: string })[],
+  opts: { batchSize?: number } = {},
+): Promise<Score[]> {
+  const batchSize = Math.max(1, opts.batchSize ?? 8);
+  const results: Score[] = [];
+
+  const ask = async (batch: (Job & { jd: string })[]): Promise<Score[]> => {
+    const user =
+      `【我的简历】\n${profileSummary}\n\n` +
+      `【待判断的岗位】\n${JSON.stringify(batch.map((j) => jobPayload(j, j.jd)), null, 1)}\n\n` +
+      `按上面说的 JSON 格式返回 ${batch.length} 条结果，jobId 必须原样带上。`;
+    const raw = await chat(cfg, [
+      { role: 'system', content: SCORE_SYSTEM_PROMPT },
+      { role: 'user', content: user },
+    ]);
+    const parsed = extractJson<{ results?: any[] }>(raw);
+    const arr = Array.isArray(parsed?.results) ? parsed.results : Array.isArray(parsed) ? parsed : [];
+    return batch.map((job) => {
+      const r = arr.find((x: any) => String(x?.jobId ?? '') === job.jobId);
+      if (!r) {
+        return { jobId: job.jobId, worth: false, score: 0, reason: '模型没返回这一条', error: 'missing' };
+      }
+      return {
+        jobId: job.jobId,
+        worth: !!r.worth,
+        score: Math.max(0, Math.min(100, Number(r.score ?? 0))),
+        reason: String(r.reason ?? '').trim(),
+      };
+    });
+  };
+
+  for (let i = 0; i < jobs.length; i += batchSize) {
+    const batch = jobs.slice(i, i + batchSize);
+    try {
+      results.push(...(await ask(batch)));
+    } catch (e) {
+      const msg = (e as Error).message;
+      for (const job of batch) {
+        results.push({ jobId: job.jobId, worth: false, score: 0, reason: '', error: msg.slice(0, 120) });
+      }
+    }
+  }
+  return results;
+}
+
+/* ---------------- 只写文案，不判断 ---------------- */
+
+/**
+ * 写文案的提示词 —— **完全对标 `SYSTEM_PROMPT`（`npm run greet` 那条链路用的）**。
+ *
+ * ⚠️ **从 SYSTEM_PROMPT 派生，不手抄** —— 手抄过一版，抄漏了规则；
+ *    派生保证「写 greeting 的规则」那段**逐字一致**，以后改一处两处同步。
+ *
+ * 与 SYSTEM_PROMPT 只差两处（都是职责不同）：
+ *   ① 任务：greet 是「判断 + 写文案」一起；这里**只写文案**（判断归 evaluate_jobs）
+ *   ② 输出格式：greet 输出 JSON；这里**只输出一句话**
+ */
+/**
+ * 写文案的提示词 —— **规则段抄自上面的 `SYSTEM_PROMPT`**（`npm run greet` 那条链路用的）。
+ *
+ * ⚠️ **这里是复制粘贴的独立副本**（不是运行时派生）：
+ *   · 抄的时候**逐字对齐，不要顺手改写措辞** —— greet 那版是打磨过的
+ *   · ⚠️ 改了上面的 `SYSTEM_PROMPT`，这段也要同步（以 greet 那版为准）
+ *   · 与 greet 的差异只有两处（都是职责不同）：
+ *     ① 任务：greet 是「判断 + 写文案」一起；这里**只写文案**（判断归 evaluate_jobs）
+ *     ② 输出格式：greet 输出 JSON；这里**只输出一句话**
+ */
+const COMPOSE_SYSTEM_PROMPT = `你是一位资深求职顾问。你的任务只有一件：
+为一个岗位写一句发给 HR 的打招呼第一句话。
+
+写 greeting 的规则（非常重要）：
+- 长度：不超过 120 个汉字。BOSS 聊天框上限 300 字符，宁短勿长。
+- 语气：像一个真人在打招呼，口语、干脆。
+- 内容：只从「个人优势」里挑和这个 JD 对得上的说 —— 技术栈、做过哪类事、经验年限；不要吹嘘简历里没有的东西。
+- 不要罗列项目经历、项目名、具体指标（62%→93% 这种）—— 给 HR 的招呼语里写这些太刻意，而且他们也看不懂。
+
+只输出这句话本身，不要任何解释文字、不要引号、不要「好的」之类的客套。`;
+
+/**
+ * 只写一条打招呼文案，**不做值不值得的判断**。
+ *
+ * ★ 和 `judgeJobs` 分开的原因：
+ *   判断归判断（`evaluate_jobs` 工具 / greet 链路），写归写（`write_greeting` 工具）。
+ *   用户决定了要打招呼之后才写 —— 写的时候不需要再判一遍，
+ *   两个混在一次调用里会让「写」工具偷偷带着一个没人要的匹配分。
+ *
+ * ⚠️ **不动 `judgeJobs`** —— greet 的生产路径依赖它（判断+文案一次出）。
+ */
+export async function composeGreeting(
+  cfg: LlmConfig,
+  profileSummary: string,
+  job: Job & { jd: string },
+  opts: { focus?: string } = {},
+): Promise<string> {
+  // ★ 输入只有两样：**我的简历（个人优势）** + **岗位 JD**
+  //   不掺「对方最近说的话」—— 这个工具只用于初次跟 HR 打招呼，
+  //   对方还没开口，没什么「对方说的」可掺。
+  const user =
+    `【我的简历】\n${profileSummary}\n\n` +
+    `【岗位】\n${JSON.stringify(jobPayload(job, job.jd), null, 1)}` +
+    (opts.focus ? `\n\n【侧重要点】\n${opts.focus}` : '') +
+    `\n\n写一句发给 HR 的打招呼第一句话。只输出这句话本身。`;
+  const raw = await chat(cfg, [
+    { role: 'system', content: COMPOSE_SYSTEM_PROMPT },
+    { role: 'user', content: user },
+  ]);
+  // 模型偶尔裹引号 / 前后加白话 —— 清掉
+  let out = raw.trim().replace(/^["「『]|["」』]$/g, '').trim();
+  if (out.length > GREETING_MAX) out = out.slice(0, GREETING_MAX);
+  return out;
+}

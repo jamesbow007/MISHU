@@ -20,8 +20,13 @@ export interface GreetOutcome {
 
 /** 岗位详情页的地址 */
 export function detailUrl(job: Job): string {
-  const qs = new URLSearchParams({ securityId: job.securityId, lid: job.lid });
-  return `https://www.zhipin.com/job_detail/${job.jobId}.html?${qs}`;
+  // ⚠️ 空值**不拼**参数 —— 短链接（只有 jobId）也能正常打开详情页（实测），
+  //   拼成 `?securityId=&lid=` 反而可能让页面认不出。
+  const qs = new URLSearchParams();
+  if (job.securityId) qs.set('securityId', job.securityId);
+  if (job.lid) qs.set('lid', job.lid);
+  const q = qs.toString();
+  return `https://www.zhipin.com/job_detail/${job.jobId}.html${q ? '?' + q : ''}`;
 }
 
 /**

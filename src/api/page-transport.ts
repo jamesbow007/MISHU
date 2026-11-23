@@ -133,6 +133,24 @@ export async function runActions(url: string, actions: any[]): Promise<any[]> {
 }
 
 /**
+ * 在**指定的标签页**里执行一串 DOM 动作。
+ *
+ * 与 runActions 的区别：不按 url 开/复用页面，直接在给定的 tabId 里跑 ——
+ * 「选定对话框」之后的操作（点发简历、点确定）都必须落在**那个**会话页上，
+ * 按 url 复用可能落到别的会话页（消息页只有一个 url，会话有好几个）。
+ *
+ * 纯新增，不改 runActions 的行为（watch/greet 的路径不受影响）。
+ */
+export async function runActionsInTab(tabId: number, actions: any[]): Promise<any[]> {
+  const data = await runTaskChecked(
+    { kind: 'page', tabId, type: 'dom', actions, waitMs: 1200 },
+    BRIDGE_TASK_TIMEOUT_MS + 5_000,
+    'DOM 操作',
+  );
+  return (data ?? []) as any[];
+}
+
+/**
  * 调用扩展里注册的页面函数（目前只有 'greeting'）。
  *
  * 与 runActions 的区别：**一整条动作链在一次 executeScript 里跑完**，

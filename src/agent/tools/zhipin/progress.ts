@@ -18,7 +18,7 @@
  */
 import { createBrowserClient } from '../../../api/browser-client.js';
 import { callApi } from '../api.js';
-import { fields, trim } from '../format.js';
+import { fields, jobLinkShort, trim } from '../format.js';
 import type { ToolDef } from '../types.js';
 
 export interface ProgressArgs {
@@ -43,6 +43,9 @@ function line(c: any, n: number, extra?: string): string {
   const bits = fields(
     '岗位', c.jobName ?? c.positionName,
     '薪资', c.jobSalary ?? c.salaryDesc ?? c.salary,
+    // ⚠️ 城市之前没映射 —— 平台三个来源都给了（实测 cityName 有值），
+    //   缺了它 agent 无法判断岗位在哪
+    '城市', c.cityName ?? c.jobCity ?? c.city,
     '公司', c.brandName ?? c.companyName,
     '经验', c.jobExperience,
     '学历', c.jobDegree,
@@ -52,6 +55,12 @@ function line(c: any, n: number, extra?: string): string {
   );
   const out = [`${n}. ${bits}`];
   if (extra) out.push(`   ${extra}`);
+  // ⚠️ 链接之前没输出 —— 平台给了 encryptJobId/securityId，
+  //   没有它 agent 拿到列表也定位不到岗位详情（调不了 view_job_detail）
+  const jobId = String(c.encryptJobId ?? '');
+  if (jobId) {
+    out.push(`   链接 ${jobLinkShort({ jobId })}`);
+  }
   return out.join('\n');
 }
 
@@ -63,7 +72,11 @@ function interviewExtra(c: any): string {
     '状态', c.statusDesc,
     'HR', c.bossName,
     '身份', c.bossTitle,
-    '形式', c.isVideo ? '视频面试' : '',
+    // ⚠️ **线上/线下的判据不是 isVideo**（实测四条面试的 isVideo 全是 0）——
+    //   真正的判据是 videoInterview=1 / meetingType=1，平台直接给
+    //   meetingTypeDesc（「腾讯会议」/「线下面试」）。
+    //   之前判不出形式 → agent 无法判断要不要入会、要不要请假（求职最要紧的字段）。
+    '形式', c.meetingTypeDesc || (c.videoInterview ? '视频面试' : ''),
   );
 }
 
@@ -90,6 +103,12 @@ export const viewProgress: ToolDef<ProgressArgs> = {
     const client = await createBrowserClient();
     const limit = Math.max(1, Number(args.最多几条 ?? 10));
     const what = args.看 ?? '全部';
+    // ⚠️ 非法枚举**不能静默返回空串**（实测：看='不存在的分类' → 0 字符、
+    //   isError=false，模型完全不知道发生了什么）。这里明确报出来并列出合法值。
+    const 合法 = ['全部', '面试', '已投递', '沟通过', '收藏'];
+    if (!合法.includes(what)) {
+      return `「看」只能是：${合法.join(' / ')}（收到的是「${what}」）。`;
+    }
     const lines: string[] = [];
 
     /* ── 面试 ── */
@@ -135,43 +154,59 @@ export const viewProgress: ToolDef<ProgressArgs> = {
     }
 
     /* ── 沟通过 / 收藏 ── */
-    if (what === '全部' || what === '沟通过' || what === '收藏') {
-      ctx.status(`读${what}…`);
-      // ★ 这两个 tab **用的是同一个接口**，靠 tag 分开（2026-11-22 抓包实测，
-      //   四个 tab 各自的请求）：
+    if (what === '全部' || what === '沟通过') {
+      ctx.status('读沟通过的岗位…');
+      // ★ 沟通过与收藏**用的是同一个接口**，靠 tag 分开（2026-11-22 抓包实测）：
       //     沟通过 tab=1 → geekGetJob?page=1&tag=5&isActive=true
       //     感兴趣 tab=4 → geekGetJob?page=1&tag=4&isActive=true
-      //   「沟通过」和「看推荐岗位」也是同一个接口 —— 平台就是这么设计的，
-      //   「沟通过」那一栏本来就是推荐流里已经在聊的那些。
+      //   「沟通过」和「看推荐岗位」也是同一个接口 —— 平台就是这么设计的。
       //
       // ⚠️ **isActive=true 不能少** —— 少了会多返回已下线的岗位
       //    （实测 tag=4：带 isActive 是 1 条，不带是 3 条）。
-      const isInterest = what === '收藏';
-      const r = await callApi(
-        client,
-        '/wapi/zprelation/interaction/geekGetJob',
-        isInterest
-          ? { page: '1', tag: '4', isActive: 'true' }
-          : { page: '1', tag: '5', isActive: 'true' },
-      );
+      const r = await callApi(client, '/wapi/zprelation/interaction/geekGetJob', {
+        page: '1', tag: '5', isActive: 'true',
+      });
       if (!r.ok) {
         lines.push(r.msg, '');
-        return trim(lines.join('\n'));
+      } else {
+        const res = r.data;
+        const list = res?.zpData?.cardList;
+        if (Array.isArray(list) && list.length) {
+          lines.push(`沟通过（${res?.zpData?.totalCount ?? list.length} 条）：`, '');
+          list.slice(0, limit).forEach((c: any, i: number) => {
+            const extra = fields('HR', c.bossName, '时间', c.actionDateDesc);
+            lines.push(line(c, i + 1, extra));
+          });
+          lines.push('');
+        } else {
+          lines.push('沟通过：暂无记录。', '');
+        }
       }
-      const res = r.data;
-      const list = res?.zpData?.cardList;
-      if (Array.isArray(list) && list.length) {
-        lines.push(`${what}（${res?.zpData?.totalCount ?? list.length} 条）：`, '');
-        list.slice(0, limit).forEach((c: any, i: number) => {
-          const extra = fields('HR', c.bossName, '时间', c.actionDateDesc);
-          lines.push(line(c, i + 1, extra));
-        });
-        lines.push('');
-      } else if (what !== '全部') {
-        lines.push(
-          res?.code === 2 ? `${what}：接口参数不对（code=2）。` : `${what}：暂无记录。`,
-          '',
-        );
+    }
+
+    /* ── 收藏（tag=4）── */
+    // ⚠️ 原来「全部」时**只取 tag=5 却把标题打成「全部（401 条）」**，
+    //    而且收藏从来没进过「全部」。现在分成两段，标题各自正确。
+    if (what === '全部' || what === '收藏') {
+      ctx.status('读收藏…');
+      const r = await callApi(client, '/wapi/zprelation/interaction/geekGetJob', {
+        page: '1', tag: '4', isActive: 'true',
+      });
+      if (!r.ok) {
+        lines.push(r.msg, '');
+      } else {
+        const res = r.data;
+        const list = res?.zpData?.cardList;
+        if (Array.isArray(list) && list.length) {
+          lines.push(`收藏（${res?.zpData?.totalCount ?? list.length} 条）：`, '');
+          list.slice(0, limit).forEach((c: any, i: number) => {
+            const extra = fields('HR', c.bossName, '时间', c.actionDateDesc);
+            lines.push(line(c, i + 1, extra));
+          });
+          lines.push('');
+        } else {
+          lines.push('收藏：暂无记录。', '');
+        }
       }
     }
 

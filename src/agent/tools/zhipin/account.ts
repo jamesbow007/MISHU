@@ -25,7 +25,7 @@ export const readAccountState: ToolDef<AccountArgs> = {
     '读账号当前状态。**★ 最重要的一条是「自动招呼语是否开启」**：' +
     '开启时平台会在沟通时自动发招呼语，agent 就不要再自己发一遍（会重复打扰）；' +
     '关闭时 agent 才需要自己写开场白。' +
-    '另外会读出简历完整度、简历是否被限制、常用语条数、已上传的附件简历数。',
+    '另外会读出简历是否被限制、常用语条数、已上传的附件简历数。',
   parameters: {
     type: 'object',
     properties: {
@@ -64,22 +64,11 @@ export const readAccountState: ToolDef<AccountArgs> = {
       }
     }
 
-    /* ── 简历完整度 / 限制 ── */
-    const st = await callApi(client, '/wapi/zpgeek/resume/complete/step.json', {
-      version: '2',
-    });
-    if (st.ok) {
-      const d = st.data?.zpData ?? {};
-      if (d.step !== undefined) {
-        lines.push(
-          fields(
-            '简历完整度', d.step,
-            '提示', d.stepText,
-            '最近完善于', d.completeTime ? new Date(d.completeTime).toLocaleDateString('zh-CN') : '',
-          ),
-        );
-      }
-    }
+    /* ── 简历限制 ── */
+    // ⚠️ 不读「简历完整度」（resume/complete/step.json）—— 实测（2026-11-23 用户确认）
+    //   它返回「完整度 0 · 最近完善于 2023/2/6」，而用户在网页端根本看不到这个口径，
+    //   数据是平台的旧指标（在线简历的旧完整度，与附件简历无关）。读出来只会误导
+    //   （模型会拿去劝用户「去完善简历」）。不读。
     const rs = await callApi(client, '/wapi/zpgeek/resume/restrict/list.json');
     if (rs.ok) {
       const restricted = Number(rs.data?.zpData?.restrictStatus ?? 0) !== 0;
@@ -96,9 +85,20 @@ export const readAccountState: ToolDef<AccountArgs> = {
     /* ── 附件简历 ── */
     const at = await callApi(client, '/wapi/zpgeek/resume/attachment/checkbox.json');
     if (at.ok) {
-      const list = at.data?.zpData?.attachmentList ?? at.data?.zpData?.list ?? [];
+      // ⚠️ **字段路径是 resumeList + showName** —— 实测（2026-11-23 独立测试组 A）：
+      //   zpData 里既没有 attachmentList 也没有 list，只有 resumeList；
+      //   标题字段是 showName（不是 title/name）。
+      //   原来读错 key → `if (list.length)` 恒假 → **附件简历清单从来没输出过**
+      //   （平台明明有 1 份）。同仓库 messages.ts:122 读的就是 resumeList。
+      const list =
+        at.data?.zpData?.resumeList ?? at.data?.zpData?.attachmentList ?? at.data?.zpData?.list ?? [];
       if (Array.isArray(list) && list.length) {
-        lines.push(`附件简历 ${list.length} 份：${list.map((x: any) => x?.title ?? x?.name ?? '?').join('、')}`);
+        lines.push(
+          `附件简历 ${list.length} 份：${list.map((x: any) => x?.showName ?? x?.title ?? x?.name ?? '?').join('、')}`,
+        );
+      } else {
+        const n = Number(at.data?.zpData?.resumeCount ?? 0);
+        if (n) lines.push(`附件简历 ${n} 份`);
       }
     }
 

@@ -1899,10 +1899,43 @@ function pageDetailTask(arg) {
   const visible = (e) => !!(e && (e.offsetParent || e.getClientRects().length));
   const out = { mode, ok: false, step: mode, at: Date.now() };
 
+  // ★★ **验证码页检测**（放最前面，所有 mode 都适用）
+  //   zhipin 对高频访问会弹滑块验证（geetest）—— 实测 2026-11-23 高频测试时触发，
+  //   页面 class 变成 page-verify / verify-container / geetext_holder。
+  //   ⚠️ 不检测的话：详情页渲染不出来 → 工具只会说「没读到 JD，轮询 N 次都没渲染出来」，
+  //      用户完全不知道为什么 —— 看起来像工具坏了，其实是账号被要求验证。
+  //   检测到就明确报「验证码」，让用户去浏览器里过一下。
+  try {
+    const cap = document.querySelector(
+      '.verify-container, .geetest_holder, .page-verify, [class*="verify-container"], [class*="captcha"]',
+    );
+    if (cap && visible(cap)) {
+      out.ok = false;
+      out.step = 'captcha';
+      out.captcha = true;
+      out.detail = '页面是滑块验证页（zhipin 对频繁访问触发了验证）';
+      return out;
+    }
+  } catch (e) {
+    /* 检测失败不影响主流程 */
+  }
+
   /** 「立即沟通」按钮：页面里有两个（一个在顶部、一个在吸顶小条里），要挑**可见的**那个 */
   const chatBtn = () => {
-    const list = Array.from(document.querySelectorAll('a.btn-startchat')).filter(visible);
-    return list[0] || null;
+    // ⚠️⚠️ **只认详情页头部主区域的按钮，没有全局兜底** —— 页面下方「更多职位 /
+    //   看过该职位的人还看了」区块里每个岗位也有 a.btn-startchat（有的还是「继续沟通」）。
+    //   之前留了「全局兜底」：主按钮没渲染好时（SPA 慢）兜底取到下方聊过岗位的
+    //   「继续沟通」→ alreadyTalked 误判 → select 静默建立会话还报「之前就聊过」
+    //   → 上层模型把平台自动发的岗位卡片归因成「HR 主动打招呼」（2026-11-23 实测两次）。
+    //   所以兜底已删：banner 里没有就返回 null —— 上层的 chat-click 会轮询重试
+    //   （等主按钮渲染），比取错按钮好得多。
+    const scopes = ['.job-banner', '.info-primary', '.job-detail .job-banner'];
+    for (const sel of scopes) {
+      const root = document.querySelector(sel);
+      const btn = root && Array.from(root.querySelectorAll('a.btn-startchat')).filter(visible)[0];
+      if (btn) return btn;
+    }
+    return null;
   };
 
   if (mode === 'scan' || mode === 'chat-click' || mode === 'read' || mode === 'read-full') {
@@ -1976,13 +2009,15 @@ function pageDetailTask(arg) {
       out.rawBanner = bannerText.slice(0, 400);
 
       // 福利标签
-      out.welfare = qa(
-        document,
-        '[class*="welfare"] li, [class*="welfare"] span, [class*="benefit"] li, [class*="benefit"] span',
-      )
+      // ⚠️ 选择器实测校准（2026-11-23）：真实结构是 `.job-tags > span`（每个标签一个 span），
+      //   原来的 `[class*="welfare"] li, ...` 一个都匹配不到 → 福利字段**一直是空的**
+      //   （测试组 B 实测 3/3 岗位全空，当时误以为是页面结构问题）。
+      // ⚠️ **要去重** —— `.job-tags` 和 `.tag-container-new` 两个容器里是**同一批**
+      //   span（实测不 dedupe 会把「生日福利、节日福利…」输出两遍）
+      const wTags = qa(document, '.job-tags span, .tag-container-new span')
         .map(txt)
-        .filter((s) => s && s.length <= 12)
-        .slice(0, 24);
+        .filter((s) => s && s.length <= 12);
+      out.welfare = [...new Set(wTags)].slice(0, 24);
 
       // HR
       const boss = document.querySelector('.job-boss-info');

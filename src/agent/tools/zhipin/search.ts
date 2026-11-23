@@ -110,6 +110,53 @@ function toJob(raw: any): Job {
   };
 }
 
+/**
+ * 薪资文本 → 月薪（K）。
+ *
+ * ⚠️ **必须识别单位** —— 2026-11-23 测试组 B 实测过原来的正则：
+ *   「200-300元/天」→ 取到 `200` → 当成 200K → **全部放行**（折算月薪只有 2~11K）
+ *   「3-5万/月」    → 取到 `3`   → 当成 3K   → **全部误杀**（实际 30~50K）
+ *
+ * 识别不了返回 null —— 调用方按「宁可多给，别误杀」处理。
+ */
+export function salaryK(text: string): number | null {
+  const s = String(text ?? '').replace(/\s+/g, '');
+  if (!s || /面议/.test(s)) return null;
+
+  // 日薪：元/天 → ×21.75（一个月按 21.75 个工作日）
+  const day = s.match(/(\d+(?:\.\d+)?)元?\/(?:天|日)/);
+  if (day) return (Number(day[1]) * 21.75) / 1000;
+  // 时薪：元/小时 → ×8
+  const hour = s.match(/(\d+(?:\.\d+)?)元?\/(?:小时|时|h|H)/);
+  if (hour) return (Number(hour[1]) * 8) / 1000;
+  // 万：「3-5万/月」→ 30~50K
+  const wan = s.match(/(\d+(?:\.\d+)?)(?:[-~]\d+(?:\.\d+)?)?万/);
+  if (wan) return Number(wan[1]) * 10;
+  // K 写法：「30-50K·13薪」「25-40k」
+  const k =
+    s.match(/(\d+(?:\.\d+)?)\s*[-~]\s*(\d+(?:\.\d+)?)\s*[Kk]/) ??
+    s.match(/(\d+(?:\.\d+)?)\s*[Kk]/);
+  if (k) return Number(k[1]);
+  // 纯数字（无单位）→ 平台惯例就是 K
+  const n = s.match(/^(\d+(?:\.\d+)?)/);
+  if (n) return Number(n[1]);
+  return null;
+}
+
+/**
+ * 这个岗位算不算「真命中」关键词 —— 平台的搜索是模糊匹配，会返回一堆相关但不同的岗位。
+ *
+ * 判据：岗位名或公司名里包含关键词的**任意一个词**（长度 ≥2 的词，太短没意义）。
+ */
+export function keywordHit(name: string, company: string, keyword: string): boolean {
+  const kw = String(keyword ?? '').trim();
+  if (!kw) return true;
+  const hay = `${name ?? ''} ${company ?? ''}`;
+  const words = kw.split(/[\s,，、/]+/).filter((w) => w.length >= 2);
+  if (!words.length) return true;
+  return words.some((w) => hay.includes(w));
+}
+
 export interface SearchArgs {
   /** 关键词，如「Agent」「大模型」 */
   关键词?: string;
@@ -187,10 +234,9 @@ const query: Record<string, string> = {
     if (args.薪资下限) {
       const min = Number(args.薪资下限);
       const kept = jobs.filter((j) => {
-        const m = String(j.salary).match(/(\d+)\s*-\s*(\d+)/) ?? String(j.salary).match(/(\d+)/);
-        if (!m) return true; // 薪资读不到就留着（宁可多给，别误杀）
-        const low = Number(m[1]);
-        return Number.isFinite(low) ? low >= min : true;
+        const k = salaryK(j.salary);
+        if (k === null) return true; // 薪资读不懂就留着（宁可多给，别误杀）
+        return k >= min;
       });
       if (kept.length !== jobs.length) {
         jobs = kept;
@@ -201,19 +247,40 @@ const query: Record<string, string> = {
 
     // ★ 把结果留一份在共享状态里 —— 「看岗位详情」按**岗位名**反查时要靠它。
     //   （原来的兜底路径只翻推荐区，而搜索来的岗位推荐区里没有 —— 实测 5 次全落空）
-    ctx.state.lastSearch = jobs.map((j) => ({
+    //
+    // ⚠️ **保留最近 3 次搜索**（不是单槽）—— 2026-11-23 测试组 B 实测：
+    //   单槽时任何一次新搜索都会整个覆盖上一次 → 「搜一批→评一批」中间
+    //   插一次别的搜索，之前那批按名反查**全部失效**。
+    const entries = jobs.map((j) => ({
       jobId: j.jobId,
       securityId: j.securityId,
       lid: j.lid,
       name: j.name,
       company: j.company,
     })) satisfies SearchEntry[];
+    const history = (ctx.state.searchHistory as SearchEntry[][]) ?? [];
+    ctx.state.searchHistory = [...history, entries].slice(-3);
+    ctx.state.lastSearch = entries;
 
     const notes: string[] = [];
     if (city.label || args.薪资下限 || args.工作经验 || args.学历要求) {
       notes.push('（公司名是脱敏的，要真实公司名就去「看岗位详情」）');
     }
     if (args.薪资下限) notes.push(`（已按 ${args.薪资下限}K 以上过滤）`);
+
+    // ⚠️ **平台搜索是模糊匹配** —— 编造的关键词也会返回一堆不相关的岗位
+    //   （实测「量子纠缠XYZ」返回 30 条量子计算岗，没有一句「没找到」）。
+    //   这里如实告诉调用方「这些都不是真命中」，免得模型拿着完全无关的岗位往下走。
+    const kw = String(args.关键词 ?? '').trim();
+    const 命中数 = kw
+      ? jobs.filter((j) => keywordHit(j.name, j.company, kw)).length
+      : jobs.length;
+    if (kw && jobs.length && 命中数 === 0) {
+      notes.push(
+        `⚠️ **没有一条真的包含「${kw}」** —— 平台搜索是模糊匹配，返回的都是相关但不同的岗位。` +
+          '不要拿这些当「搜到了」的结果。',
+      );
+    }
 
     return trim(jobList(jobs, { total, hasMore: !!res?.zpData?.hasMore, note: notes.join(' ') }));
   },

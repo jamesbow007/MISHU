@@ -86,6 +86,26 @@ function pickNum(obj: any, keys: string[]): number | undefined {
 let myUid: number | undefined;
 
 /**
+ * 拿「我是谁」（带兜底 —— 没取过就拉一次登录态）。
+ *
+ * 用途：会话列表的 `lastMessageInfo.fromId` 要跟它比对才能判断
+ * 「最后一条消息是谁发的」—— 不判断的话，模型会把用户自己发的消息
+ * 当成 HR 说的（实测 2026-11-23：用户回复「已经离职了…」被当成对方的话，
+ * 得出「对方在等你回复」的反向结论）。
+ */
+export async function ensureMyUid(client: BossClient): Promise<number | undefined> {
+  if (myUid !== undefined) return myUid;
+  try {
+    const res: any = await client.request(USER_INFO_PATH, { method: 'GET' });
+    const uid = Number((res?.zpData as any)?.userId);
+    if (Number.isFinite(uid)) myUid = uid;
+  } catch {
+    /* 拿不到就算了 —— 调用方按「方向未知」处理 */
+  }
+  return myUid;
+}
+
+/**
  * 我自己的附件简历 id 集合。
  *
  * 用途：附件简历消息（body.type=12）服务端把 from 记成了**对方**
@@ -558,6 +578,12 @@ export async function listMessages(
   opt: { limit?: number } = {},
 ): Promise<ChatMessage[]> {
   const limit = opt.limit ?? 50;
+
+  // 先拿到「我是谁」—— 消息归属判定靠 uid 比对。
+  // ⚠️ myUid 只在 probeLogin 里赋值，而工具层（read_chat/select_chat）从不调它
+  //   → 实测（2026-11-23 独立测试）全部消息 fallback 成 peer，用户自己的话
+  //     全标成「HR」。这里补个兜底：没取过就拉一次登录态。
+  await ensureMyUid(client);
 
   // 先拿到「我的简历 id 集合」，用于判断附件简历消息是谁发的
   await ensureMyResumes(client);

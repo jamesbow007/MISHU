@@ -10,13 +10,18 @@ import type { ToolSpec } from '../../api/llm.js';
 import { readAccountState } from './zhipin/account.js';
 import { readChat, viewConversations } from './zhipin/chat.js';
 import { viewJobDetail } from './zhipin/detail.js';
+import { evaluateJobs } from './zhipin/evaluate.js';
 import { viewInterestedInMe, viewRecommendedJobs } from './zhipin/jobs.js';
 import { viewProgress } from './zhipin/progress.js';
+import { sendMessage } from './zhipin/send.js';
+import { sendResume } from './zhipin/resume-send.js';
+import { selectChat } from './zhipin/select.js';
 import { searchJobs } from './zhipin/search.js';
+import { writeGreeting } from './zhipin/write.js';
 import type { ToolDef } from './types.js';
 
 export const ZHIPIN_TOOLS: ToolDef[] = [
-  // ① 先看账号状态（决定后面走哪条路）
+  // ① 先看账号状态（决定后面走哪条路 —— 包括「自动招呼语开没开」）
   readAccountState,
   // ② 找机会（三条路）
   searchJobs,
@@ -29,6 +34,16 @@ export const ZHIPIN_TOOLS: ToolDef[] = [
   readChat,
   // ⑤ 复盘
   viewProgress,
+  // ⑥ 评估（只打分，不写文案）
+  evaluateJobs,
+  // ⑦ 写（只生成草稿，不发送）
+  writeGreeting,
+  // ⑧ 选定对话框（定位 —— 之后的一切都针对当前对话框）
+  selectChat,
+  // ⑨ 发送（通用原语：往当前对话框发任何文本，不可逆）
+  sendMessage,
+  // ⑩ 投附件简历（前置：双方交流过；zhipin 机制，工具层硬拦）
+  sendResume,
 ];
 
 export function getTool(name: string): ToolDef | undefined {
@@ -58,5 +73,5 @@ export function toolLabels(): string[] {
   return ZHIPIN_TOOLS.map((t) => t.label);
 }
 
-export { searchJobs, viewRecommendedJobs, viewInterestedInMe, viewJobDetail, viewConversations, readChat, viewProgress, readAccountState };
+export { searchJobs, viewRecommendedJobs, viewInterestedInMe, viewJobDetail, viewConversations, readChat, viewProgress, readAccountState, evaluateJobs, writeGreeting, selectChat, sendMessage, sendResume };
 export type { ToolDef, ToolContext } from './types.js';
