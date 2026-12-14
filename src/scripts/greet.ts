@@ -90,6 +90,22 @@ function log(msg: string) {
   }
 }
 
+/**
+ * 内存快照 —— 排查「跑久了 JavaScript heap out of memory」用。
+ *
+ * 2026-12-11 实测：跑了 31 分钟（发出 44 个）后堆顶到 4GB 被 V8 杀掉，
+ * 当时没有任何内存数据，根因没法定位。现在每处理完一个岗位打一行，
+ * 下次再崩之前至少能看出是「单调上涨」（泄漏）还是「每轮锯齿」（单轮太大）。
+ * 纯日志，不影响任何逻辑。
+ */
+function mem(tag: string) {
+  const m = process.memoryUsage();
+  const mb = (n: number) => Math.round(n / 1024 / 1024);
+  log(
+    `  [内存] ${tag} rss ${mb(m.rss)}MB · heap ${mb(m.heapUsed)}/${mb(m.heapTotal)}MB · 外部 ${mb(m.external)}MB`,
+  );
+}
+
 /** 等扩展连上（看它最近一次轮询的新鲜度，别看 60 秒窗口的 connected） */
 async function waitForExtension(timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
@@ -218,6 +234,7 @@ interface RoundOpts {
 
 async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
   const state = loadGreetState();
+  mem('轮初');
 
   // ① 我的简历
   log('读我的在线简历…');
@@ -552,6 +569,7 @@ ${job.name} · ${job.company} · ${job.bossName || '?'} · ${job.salary}`);
       log(`  ❌ 失败：${r.step} ${r.detail ?? ''}`);
     }
 
+    mem(`本条结束（${r.ok ? '已发出' : '失败'}）`);
     currentPage = null; // 页面留着给下一个岗位用（整轮只开一个）
     lastGreetAt = Date.now();
   }
@@ -563,6 +581,7 @@ ${job.name} · ${job.company} · ${job.bossName || '?'} · ${job.salary}`);
   saveGreetState(state);
   // 把这轮开的标签页关掉（我们用的那个 + 页面自己多开的那些）
   await cleanupRoundTabs();
+  mem('轮末');
 
   log(
     `
