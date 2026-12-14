@@ -106,6 +106,24 @@ function mem(tag: string) {
   );
 }
 
+/** 今天的日期 YYYY-MM-DD（本地日期，跟「每日上限」的翻页口径一致） */
+function todayStr(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/**
+ * 今天已投递 / 当前上限 —— 启动时打一遍，之后每处理完一个岗位再打一遍。
+ *
+ * 「已投递」只数**发成功**的（`sentToday` 读的是 state.stats.sentToday，
+ * 只有 status==='sent' 才 +1），失败的尝试不占额度。
+ */
+function progressLine(state: ReturnType<typeof loadGreetState>, cfg: GreetConfig) {
+  const limit = cfg.dailyLimit > 0 ? String(cfg.dailyLimit) : '不限';
+  log(`  [今天已投递 ${sentToday(state)} / 上限 ${limit}]`);
+}
+
 /** 等扩展连上（看它最近一次轮询的新鲜度，别看 60 秒窗口的 connected） */
 async function waitForExtension(timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
@@ -570,6 +588,7 @@ ${job.name} · ${job.company} · ${job.bossName || '?'} · ${job.salary}`);
     }
 
     mem(`本条结束（${r.ok ? '已发出' : '失败'}）`);
+    progressLine(state, cfg);
     currentPage = null; // 页面留着给下一个岗位用（整轮只开一个）
     lastGreetAt = Date.now();
   }
@@ -675,6 +694,9 @@ async function main() {
   }
 
   log('════ 主动打招呼 ════');
+  // 先亮今天的日期，再亮进度（之后每投完一个再打一遍）
+  log(`  日期   : ${todayStr()}（周${'日一二三四五六'[new Date().getDay()]}）`);
+  progressLine(loadGreetState(), cfg);
   log(`  模型   : ${llm.model} @ ${llm.baseUrl}`);
   log(`  干跑   : ${dryRun ? '是（一个字都不发）' : '否（会真的打招呼）'}`);
   if (limit > 0) log(`  本轮上限: ${limit} 个`);
