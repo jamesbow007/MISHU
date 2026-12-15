@@ -1735,9 +1735,68 @@ function pageSurfaceTask(arg) {
     return o;
   };
 
+  /* ---------------- 页面提示：弹窗 + 轻提示 + 验证码 ---------------- */
+
+  /**
+   * 提示弹窗 —— 点「立即沟通」**不一定直接进聊天**，服务端可以先弹一个提示。
+   *
+   * 2026-12-14 实测：当天沟通到 120 位时点「立即沟通」，页面弹
+   * 「温馨提示：您今天已与120位BOSS沟通，还剩30次沟通机会哦」，只有一个「好」。
+   * 点「好」的回调是**重新发起一次**沟通，服务端这才放行、跳聊天页。
+   * 不处理它，上层只会等 30 秒然后报「弹窗和聊天页都没出现」。
+   *
+   * 结构来自页面自己的 $.dialog 插件（static.zhipin.com/zhipin-geek-seo/…/web/geek/js/main.js）：
+   *   body > div.dialog-wrap[.greet-pop]
+   *     div.dialog-layer
+   *     div.dialog-container
+   *       div.dialog-title > h3.title「温馨提示」
+   *       div.dialog-con「您今天已与…」
+   *       div.dialog-footer > div.btns > span.btn.btn-sure「好」[span.btn.btn-outline.btn-cancel]
+   *
+   * ⚠️ 「打招呼」弹窗也是这个插件生成的（.dialog-wrap.startchat-dialog），
+   *    但它**没有底部按钮** —— 所以这里只认「带底部按钮的」弹窗，不会把它当成提示。
+   */
+  const noticeBox = () => {
+    const wraps = Array.from(document.querySelectorAll('.dialog-wrap')).filter(visible);
+    // 有底部按钮的优先 —— 「温馨提示」那一类（点「好」才继续）
+    const withBtns = wraps.find((w) =>
+      Array.from(w.querySelectorAll('.dialog-footer .btns .btn')).some(visible),
+    );
+    if (withBtns) return withBtns;
+    // 没按钮、但文案是「沟通额度」的 —— 平台硬拦（点不掉），也报上去让上层收工
+    return wraps.find((w) => /沟通/.test(txt(w)) && /还剩|机会|上限|已达/.test(txt(w))) || null;
+  };
+  const noticeInfo = (w) => ({
+    open: true,
+    title: txt(w.querySelector('.dialog-title .title')),
+    text: txt(w.querySelector('.dialog-con')),
+    buttons: Array.from(w.querySelectorAll('.dialog-footer .btns .btn'))
+      .filter(visible)
+      .map((b) => ({ text: txt(b), sure: /\bbtn-sure\b/.test(String(b.className || '')) })),
+  });
+
+  /** 轻提示（$.toast）—— 只显示 2 秒多，state 里碰到就带回去 */
+  const toastText = () => {
+    const t = document.querySelector('#toast .toast-con');
+    return t && visible(t) ? txt(t) : '';
+  };
+
+  /** 滑块验证（zhipin 对高频访问触发的 geetest）—— 和 pageDetailTask 用同一组选择器 */
+  const captchaSeen = () => {
+    const cap = document.querySelector(
+      '.verify-container, .geetest_holder, .page-verify, [class*="verify-container"], [class*="captcha"]',
+    );
+    return !!(cap && visible(cap));
+  };
+
   /* ---------------- 分派 ---------------- */
 
   if (mode === 'state') {
+    // 页面提示（弹窗 / 轻提示 / 验证码）—— 每个表面都带，调用方按需读
+    const nb = noticeBox();
+    out.notice = nb ? noticeInfo(nb) : { open: false };
+    out.toast = toastText();
+    out.captcha = captchaSeen();
     if (surface === 'both') {
       out.both = { greet: greetState(), chat: chatState() };
       out.ok = true;
@@ -1825,6 +1884,35 @@ function pageSurfaceTask(arg) {
     btn.click();
     out.ok = true;
     out.step = 'submitted';
+    return out;
+  }
+
+  if (mode === 'notice-click') {
+    // 点提示弹窗的确认键（「好」/「确定」）。
+    // ⚠️ expect：调用方认过的文案片段 —— 对不上就**不点**。
+    //    这个插件生成的弹窗什么都有（解除拉黑 / 开通会员 / 跳购买页…），盲点会出事。
+    const w = noticeBox();
+    if (!w) {
+      out.ok = false;
+      out.step = 'no-notice';
+      return out;
+    }
+    out.notice = noticeInfo(w);
+    if (A.expect && !out.notice.text.includes(String(A.expect))) {
+      out.ok = false;
+      out.step = 'notice-mismatch';
+      return out;
+    }
+    const sure = Array.from(w.querySelectorAll('.dialog-footer .btns .btn-sure')).filter(visible)[0];
+    if (!sure) {
+      out.ok = false;
+      out.step = 'no-sure-btn';
+      return out;
+    }
+    sure.click();
+    out.ok = true;
+    out.step = 'notice-clicked';
+    out.clicked = txt(sure);
     return out;
   }
 

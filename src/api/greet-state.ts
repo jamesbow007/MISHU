@@ -39,7 +39,23 @@ export interface GreetState {
    * （失败通常是一次性的：页面没加载好、按钮没找到）。
    */
   bosses: Record<string, { at: number; status: 'sent' | 'failed' } | number>;
-  stats: { day: string; sentToday: number; rounds: number };
+  stats: {
+    day: string;
+    sentToday: number;
+    rounds: number;
+    /**
+     * 平台今天已经明确提示过「沟通上限」（页面弹过「您已达到沟通上限」）。
+     * 记下之后当天再启动 greet 直接收工 —— 不开页、不拉列表、不再去点按钮。
+     */
+    quotaDone?: { day: string; at: number; used?: number; detail: string };
+    /**
+     * 平台自己报的沟通额度 —— 弹「您今天已与N位BOSS沟通，还剩M次」时记下。
+     *
+     * `remaining` = 此刻还能发几个；之后每发出去一个减一，减到 0 就不再去点下一个
+     * （点之前得先花一次模型调用，平台不让发的话那次调用就是白烧的）。
+     */
+    platform?: { day: string; at: number; used: number; remaining: number };
+  };
 }
 
 /**
@@ -136,6 +152,35 @@ export function sentToday(state: GreetState): number {
   return state.stats.sentToday ?? 0;
 }
 
+/** 平台今天是不是已经提示过「沟通上限」—— 是的话当天就不用再跑了 */
+export function quotaDoneToday(state: GreetState): GreetState['stats']['quotaDone'] | null {
+  const q = state.stats.quotaDone;
+  if (!q || q.day !== localDay()) return null;
+  return q;
+}
+
+/** 记下「平台今天提示了沟通上限」（跨天自动失效） */
+export function noteQuotaDone(state: GreetState, detail: string, used?: number): void {
+  state.stats.quotaDone = { day: localDay(), at: Date.now(), used, detail };
+}
+
+/** 平台口径下今天还能发几个（平台没报过就是 null = 未知） */
+export function platformRemaining(state: GreetState): number | null {
+  const p = state.stats.platform;
+  if (!p || p.day !== localDay()) return null;
+  return p.remaining;
+}
+
+/**
+ * 平台弹了「您今天已与N位BOSS沟通，还剩M次」—— 记下它的口径。
+ *
+ * ⚠️ 要在给**当前这个岗位**记「已发出」之前调：M 是「这条发出之前」的数，
+ *    当前这条发成功后由 recordGreeting 减掉。
+ */
+export function notePlatformQuota(state: GreetState, used: number, remaining: number): void {
+  state.stats.platform = { day: localDay(), at: Date.now(), used, remaining };
+}
+
 /** 记一次打招呼 */
 export function recordGreeting(
   state: GreetState,
@@ -171,7 +216,13 @@ export function recordGreeting(
           ? { at: prevAt ? Math.min(prevAt, at) : at, status: 'sent' } // 都是成功 → 从最早那次算
           : { at, status: rec.status };
   }
-  if (rec.status === 'sent') state.stats.sentToday += 1;
+  if (rec.status === 'sent') {
+    state.stats.sentToday += 1;
+    // 平台报过「还剩 M 次」→ 每发出去一个，它的数也少一个
+    if (platformRemaining(state) !== null && state.stats.platform!.remaining > 0) {
+      state.stats.platform!.remaining -= 1;
+    }
+  }
 }
 
 /* ---------------- 判断结果缓存 ---------------- */

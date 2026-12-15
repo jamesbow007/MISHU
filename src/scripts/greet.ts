@@ -25,13 +25,16 @@ import {
   type JobPage,
 } from '../api/greet.js';
 import { closeTabs, closeTabsOpenedSince, tabIdsSnapshot, type TabSnapshot } from '../api/page-transport.js';
-import { listSessions } from '../api/messages.js';
 import {
   backfillBosses,
   greetedRecently,
   JUDGE_TTL_MS,
   loadGreetState,
   loadJudgeCache,
+  notePlatformQuota,
+  noteQuotaDone,
+  platformRemaining,
+  quotaDoneToday,
   recordGreeting,
   saveGreetState,
   saveJudgeCache,
@@ -55,16 +58,22 @@ const DATA_DIR = path.join(ROOT, 'data');
 const LOG_FILE = path.join(DATA_DIR, 'greet.log');
 
 /**
- * 一次「服务端确认」最多刷几次会话列表。
+ * 平台把整条路拦死的那几种失败 —— 遇到就**收工**（不是「这个岗位不行」）。
  *
- * 为什么要有上限：会话列表接口（`geekFilterByLabel`）一次返回**全部**会话
- * （几百条），是会被风控盯上的请求 —— 实测连打 4~5 个就 code=37，
- * 撞上之后 bridge 会在请求内部睡 90 秒再重试，整个确认过程会卡住一两分钟。
+ *   quota-exhausted  今天的沟通额度用完了（平台弹提示 / toast）
+ *   notice-blocked   页面弹了不认识的提示框（完善信息 / 开通会员…）—— 不乱点
+ *   captcha          滑块验证（高频访问触发）—— 得用户手动过
  *
- * 2 次够用：新会话一般 1~3 秒就建好，第一次刷新多半已经能看到；
- * 再多刷也是白刷（服务端还没落库）。
+ * 2026-12-14 之前没有这些：额度到顶只会一直报 greet-surface-not-ready，
+ * 失败不计数、也不触发每日上限，于是对着空气点了 9~26 次（12/10、12/13、12/14）。
  */
-const MAX_SESSION_REFRESH = 2;
+const BLOCKING_STEPS = new Set(['quota-exhausted', 'notice-blocked', 'captcha']);
+
+/** 连续这么多次没发出去就收工 —— 平台限流时再点也是白点 */
+const MAX_CONSECUTIVE_FAILS = 3;
+
+/** 本次运行到此为止的原因（runRound 设，main 看到就收工退出） */
+let stopAll: string | null = null;
 
 /* ---------------- 小工具 ---------------- */
 
@@ -118,10 +127,20 @@ function todayStr(): string {
  *
  * 「已投递」只数**发成功**的（`sentToday` 读的是 state.stats.sentToday，
  * 只有 status==='sent' 才 +1），失败的尝试不占额度。
+ *
+ * ⚠️ **它和网页上「已与 N 位 BOSS 沟通」不是一个口径**：
+ *   平台数的是「你今天发起的会话」—— 建了会话但没发出消息的也算
+ *   （手动点的、发消息失败的那些）；这里数的是真发出去的招呼。
+ *   平台弹过额度提示后，会把它的口径一起打出来，两个数一眼能对上。
  */
 function progressLine(state: ReturnType<typeof loadGreetState>, cfg: GreetConfig) {
   const limit = cfg.dailyLimit > 0 ? String(cfg.dailyLimit) : '不限';
-  log(`  [今天已投递 ${sentToday(state)} / 上限 ${limit}]`);
+  const done = quotaDoneToday(state);
+  const left = platformRemaining(state);
+  let platform = '';
+  if (done?.used !== undefined) platform = `（平台口径：今天已发起 ${done!.used} 个会话）`;
+  else if (left !== null) platform = `（平台口径：还剩 ${left} 次沟通机会）`;
+  log(`  [今天已投递 ${sentToday(state)} / 上限 ${limit}]${platform}`);
 }
 
 /** 等扩展连上（看它最近一次轮询的新鲜度，别看 60 秒窗口的 connected） */
@@ -254,6 +273,30 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
   const state = loadGreetState();
   mem('轮初');
 
+  // ★ 平台今天已经明确说过「沟通上限」了 —— 不开简历页、不拉列表，直接收工
+  //   （之前只在「本轮」停下：再启动一次 greet，又要去点一次才知道额度没了）
+  const done = quotaDoneToday(state);
+  if (done) {
+    const at = new Date(done.at).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+    log(
+      `\n平台今天已经提示过沟通上限（${at}）：${done.detail}\n` +
+        `今天已发出 ${sentToday(state)} 个招呼 —— 不做任何事。` +
+        '\n（如果之后又有了额度、今天还要跑：把 data/greet-state.json 里 stats.quotaDone 这一项删掉）',
+    );
+    stopAll = '平台今天的沟通额度已用完';
+    return;
+  }
+
+  // ★ 平台报过「还剩 M 次」，M 已经用完 —— 同样直接收工，不去点下一个
+  if (platformRemaining(state) === 0) {
+    log(
+      `\n平台提示「还剩 M 次」以来，那 M 次已经发完了（今天已发出 ${sentToday(state)} 个）—— 不做任何事。` +
+        '\n（如果之后又有了额度、今天还要跑：把 data/greet-state.json 里 stats.platform 这一项删掉）',
+    );
+    stopAll = '平台的沟通机会已用完（按它自己报的数）';
+    return;
+  }
+
   // ① 我的简历
   log('读我的在线简历…');
   const profile = await readMyProfile();
@@ -304,17 +347,20 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
   const dailyLeft = () =>
     cfg.dailyLimit > 0 ? Math.max(0, cfg.dailyLimit - sentToday(state)) : Infinity;
 
-  // 服务端确认用的登录态 + 会话列表（发完一条就查一次）
+  // 服务端确认用的登录态（发完一条就查一次）
+  // ⚠️ **不再预拉会话列表** —— 确认改用 `historyMsg?bossId=<这个岗位的 HR>`（轻接口、精确），
+  //    列表是重接口（一次返回全部会话），拉它既慢又容易被风控盯上。
   const client = opts.dryRun ? null : await createBrowserClient().catch((e) => {
     log('⚠️ 拿不到登录态，服务端确认用不了：' + (e as Error).message);
     return null;
   });
-  let sessions = client ? await listSessions(client, { labelId: 0, enrich: 'none' }).catch(() => []) : [];
 
   let judged = 0;
   let worthCount = 0;
   let sentCount = 0;
   let skipped = 0;
+  /** 连续几次没发出去 —— 到 3 次就收工（平台多半在限流，再点也是白点） */
+  let consecutiveFails = 0;
   /**
    * 这一轮用的标签页（**整轮只开一个**，每个岗位导航过去用）。
    *
@@ -392,6 +438,17 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
     if (dailyLeft() <= 0) {
       log(`
 今天已经打了 ${sentToday(state)} 个招呼（上限 ${cfg.dailyLimit}），收工。`);
+      break;
+    }
+    // ★ 平台报过「还剩 M 次」，M 已经用完 —— **在花模型调用之前**就停。
+    //   判断 + 写招呼语必须在点「立即沟通」之前做，而平台要到点了才说不让发；
+    //   不在这里停，下一个岗位就必然白烧一次模型调用（再撞一次「沟通上限」）。
+    if (platformRemaining(state) === 0) {
+      log(
+        `
+平台提示「还剩 M 次」以来，那 M 次已经发完了（今天已发出 ${sentToday(state)} 个）—— 收工，不再去点下一个。`,
+      );
+      stopAll = '平台的沟通机会已用完（按它自己报的数）';
       break;
     }
     if (sentCount >= limit && limit > 0) {
@@ -537,35 +594,23 @@ ${job.name} · ${job.company} · ${job.bossName || '?'} · ${job.salary}`);
     const pageForGreeting = currentPage;
     const r = await greetInPage(pageForGreeting, j!.greeting, async (jb, g) => {
       if (!client) return true;
-      // 一直查到截止时刻为止 —— 不写死试几次、也不写死间隔
-      //
-      // 两类请求要分开对待：
-      //   · **会话列表**（重）：一次返回全部会话（几百条），会被风控盯上
-      //     （实测连打 4~5 个就 code=37，撞上之后 bridge 会在请求内部
-      //      睡 90 秒再重试 → 整个确认卡住一两分钟，后面所有 API 全废）。
-      //     → 最多刷 2 次，间隔拉开。
-      //   · **消息历史**（轻）：确认「这句话在不在」靠它。
-      //     → 每 2 秒查一次，一直到 15 秒。
-      //
-      // 为什么列表最多 2 次：点完发送到服务端建好会话要 1~3 秒，
-      // 第一次刷新太早会打空，第二次（几秒后）才拿得到新会话。
-      // 再多刷也是白刷 —— 服务端没落库的时候刷多少次都一样。
+      // 一直查到截止时刻为止 —— 不写死试几次、也不写死间隔。
+      // 确认靠 `historyMsg?bossId=<这个岗位的 HR>`（轻接口、精确到这个会话），
+      // 点完发送到服务端落库要 1~3 秒，所以每 2 秒查一次、查到 15 秒。
       const until = Date.now() + 15_000;
-      let refreshed = 0;
       for (;;) {
-        if (refreshed < MAX_SESSION_REFRESH) {
-          sessions = await listSessions(client, { labelId: 0, enrich: 'none' }).catch(() => sessions);
-          refreshed++;
-          if (await verifyGreeting(client, jb, g, sessions)) return true;
-        } else {
-          // 列表不再刷了（重接口）—— 只用手上这份查消息历史（轻接口）
-          if (await verifyGreeting(client, jb, g, sessions)) return true;
-        }
+        if (await verifyGreeting(client, jb, g)) return true;
         if (Date.now() >= until) break;
         await sleep(2000);
       }
       return false;
     });
+
+    // ★ 平台弹了「还剩 M 次」—— **必须赶在下面记「已发出」之前**记下它的口径：
+    //   M 是「这一条发出之前」的数，紧接着 recordGreeting 会把它减一，两边才对得上。
+    if (r.quota?.kind === 'continue' && r.quota.remaining !== undefined) {
+      notePlatformQuota(state, r.quota.used ?? 0, r.quota.remaining);
+    }
 
     if (r.ok) {
       recordGreeting(state, {
@@ -575,7 +620,16 @@ ${job.name} · ${job.company} · ${job.bossName || '?'} · ${job.salary}`);
       saveGreetState(state);
       if (bossId) greetedBossesThisRound.add(bossId);
       sentCount++;
+      consecutiveFails = 0;
       log(`  ✅ 已发出${r.convName ? '（' + r.convName + '）' : ''}`);
+    } else if (r.step === 'quota-exhausted') {
+      // ★ 平台说「沟通上限」—— **不是这个岗位的问题**：
+      //   不给它记失败（记了要白占一天的冷却），只把「今天额度用完」记到当天
+      noteQuotaDone(state, r.detail ?? '', r.quota?.used);
+      saveGreetState(state);
+      consecutiveFails++;
+      log(`  ❌ 没发出：${r.step} ${r.detail ?? ''}`);
+      stopAll = `平台拦住了（quota-exhausted）：${r.detail ?? ''}`;
     } else {
       recordGreeting(state, {
         jobId: job.jobId, bossId: job.bossId, name: job.bossName, company: job.company,
@@ -584,13 +638,37 @@ ${job.name} · ${job.company} · ${job.bossName || '?'} · ${job.salary}`);
       saveGreetState(state);
       // 失败也算「这轮联系过」—— 同一个人这轮就别再打了
       if (bossId) greetedBossesThisRound.add(bossId);
+      consecutiveFails++;
       log(`  ❌ 失败：${r.step} ${r.detail ?? ''}`);
+      // ★ 平台把整条路拦死了 → 退出进程（不是「这个岗位不行」）。
+      //   为什么强调「退出」而不是「下一轮再说」：每试一个岗位，都要先花一次模型调用
+      //   （判断 + 写招呼语）才知道能不能发 —— 平台已经不让你发了，这些调用全是白烧 token。
+      if (BLOCKING_STEPS.has(r.step ?? '')) {
+        stopAll = `平台拦住了（${r.step}）：${r.detail ?? ''}`;
+      } else if (r.quota) {
+        // 平台的额度提示框出现过（「好」也点过了），聊天界面还是没出来 ——
+        // 这条路今天走不通，别再拿下一个岗位去试（每个都要先花一次模型调用）
+        stopAll = `点过平台的额度提示之后还是进不了聊天：${r.detail ?? ''}`;
+      } else if (consecutiveFails >= MAX_CONSECUTIVE_FAILS) {
+        stopAll =
+          `连续 ${consecutiveFails} 次没发出去（最近一次：${r.step} ${r.detail ?? ''}）` +
+          ' —— 平台多半在限流，再点也是白点';
+      }
+    }
+
+    // 平台在提示框里报了自己的口径 —— 和我们的数放在一起，两个数差在哪一眼能看出来
+    if (r.quota?.used !== undefined) {
+      const left = r.quota.remaining !== undefined ? `，还剩 ${r.quota.remaining} 次` : '';
+      log(`  平台口径：今天已与 ${r.quota.used} 位 BOSS 沟通${left}（本工具今天发出 ${sentToday(state)} 条）`);
     }
 
     mem(`本条结束（${r.ok ? '已发出' : '失败'}）`);
     progressLine(state, cfg);
     currentPage = null; // 页面留着给下一个岗位用（整轮只开一个）
     lastGreetAt = Date.now();
+    // ★ 平台把路拦死了 / 连续失败 —— 立刻跳出，别再拿下一个岗位去撞
+    //   （之前只记了 stopAll 没跳出：22:53 那次对着「沟通上限」的弹窗连试了 4 个岗位）
+    if (stopAll) break;
   }
 
   // 轮次收尾
@@ -718,6 +796,7 @@ async function main() {
     } catch (e) {
       log('❌ 本轮出错：' + (e as Error).message);
     }
+    if (stopAll) log(`\n⛔ ${stopAll}`);
     await bridge.stop().catch(() => {});
     releaseLock();
     return;
@@ -741,6 +820,16 @@ async function main() {
       await runRound(cfg, llm, opts);
     } catch (e) {
       log('❌ 本轮出错：' + (e as Error).message);
+    }
+    // ★ 平台把路拦死了（额度用完 / 弹了不认识的框 / 滑块验证 / 连续失败）→ 收工，
+    //   不再开下一轮对着空气点按钮
+    if (stopAll) {
+      log(`\n⛔ ${stopAll}`);
+      log('（本次运行到此为止 —— 不再开下一轮）');
+      await cleanupRoundTabs().catch(() => {});
+      await bridge.stop().catch(() => {});
+      releaseLock();
+      return;
     }
     const wait = Math.max(60, cfg.roundGapSec || cfg.intervalMaxSec);
     log(`\n（${wait} 秒后开始下一轮）`);

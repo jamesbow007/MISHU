@@ -135,6 +135,8 @@ export interface PlainCookie {
 interface Waiter {
   resolve: (taskId: string, task: any) => void;
   timer: NodeJS.Timeout;
+  /** 挂起的那条 poll 连接 —— 派任务前要确认它还活着（SW 被回收时它已经断了） */
+  res: import('node:http').ServerResponse;
 }
 
 export class CookieBridge {
@@ -318,12 +320,25 @@ export class CookieBridge {
           });
           this.pendingResults.set(taskId, res);
 
-          this.pendingTasks.push({ taskId, task });
-
-          const w = this.waiters.shift();
-          if (w) {
+          // ★★ **一个任务只能派一次** —— 有挂起的 poll 就直接给它，**队列里不留副本**。
+          //
+          //   以前是「先入队，再给等待者」：等待者把任务领走了，队列里那份还在，
+          //   下一个 poll 又把**同一个任务**领走一遍 → 页面函数被执行两次。
+          //   实测（2026-12-14）：客户端派发 1 次、扩展回传 2 次结果；
+          //   「点立即沟通」被点两次、多开一个同地址的页面、读简历多开一个页，
+          //   都是这一个 bug（它在第一个提交里就存在，只是要「派发时有等待者在」才触发）。
+          //
+          //   等待者已经断了（SW 被回收 / 连接抖了）就跳过它，任务回队列等下一个 poll。
+          let w: Waiter | undefined;
+          while ((w = this.waiters.shift())) {
             clearTimeout(w.timer);
+            if (!w.res.destroyed && !w.res.writableEnded) break;
+            w = undefined;
+          }
+          if (w) {
             w.resolve(taskId, task);
+          } else {
+            this.pendingTasks.push({ taskId, task });
           }
         });
         return;
@@ -481,7 +496,13 @@ export class CookieBridge {
       res.end('{"idle":true}');
     }, 20_000);
 
-    this.waiters.push({ resolve: send, timer });
+    // 扩展那边提前断了（SW 被回收 / 连接抖了）→ 这个等待者作废，别让它去接任务
+    res.on('close', () => {
+      clearTimeout(timer);
+      this.waiters = this.waiters.filter((w) => w.timer !== timer);
+    });
+
+    this.waiters.push({ resolve: send, timer, res });
   }
 
   /**
