@@ -1,3 +1,5 @@
+# 参考
+ref_agent/
 # 依赖
 node_modules/
 
@@ -21,6 +23,9 @@ docs/
 # 编辑器 / 系统
 .vscode/
 .idea/
+# Claude Code 的**本机私有**设置（个人权限等 —— 本机保留，不进仓库）
+# 共享的 .claude/settings.json 要进仓库，只有 local 这份不进
+.claude/settings.local.json
 .DS_Store
 Thumbs.db
 

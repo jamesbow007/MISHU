@@ -1,11 +1,50 @@
 /** 主动打招呼 —— 在已打开的岗位详情页里给 HR 发一条开场白（流程见 typeAndSend）。 */
 import { type Job } from './jobs.js';
-import { listMessages, listSessions, type ChatSession } from './messages.js';
+import { HISTORY_PATH, listMessages, listSessions, type ChatSession } from './messages.js';
 import type { BossClient } from './client.js';
 import { runPageFn, runPageFnFull } from './page-transport.js';
 import { sleep } from './util.js';
 
 const POLL_MS = 400;
+
+/**
+ * 页面上「沟通额度」提示框的两种形态（都是 2026-12-14 实测的原文）：
+ *
+ *   ① 还能继续打：标题「温馨提示」
+ *      正文「您今天已与120位BOSS沟通，还剩30次沟通机会哦」  按钮「好」
+ *      → **必须点「好」**：点完页面会重新发起一次沟通，服务端这才放行、跳聊天页。
+ *        不点，聊天界面永远不会出现（只会等 30 秒然后报 greet-surface-not-ready）。
+ *
+ *   ② 硬上限：标题「您已达到沟通上限」
+ *      正文「您今天已与150位BOSS沟通，休息一下，明天再来吧～」  按钮「确定」
+ *      → 不点，直接收工。
+ *
+ * ⚠️ 两种的正文都以「您今天已与N位BOSS沟通」开头 —— 区别只在有没有「还剩M次」。
+ *    之前只按正文里的「还剩/机会/上限」判，②被当成了「不认识的框」（标题里的「上限」没看）。
+ */
+interface QuotaNotice {
+  kind: 'continue' | 'done';
+  /** 平台口径：今天已与几位 BOSS 沟通 */
+  used?: number;
+  /** 还剩几次（只有「还能继续打」的形态有） */
+  remaining?: number;
+}
+
+export function classifyQuotaNotice(title: unknown, text: unknown): QuotaNotice | null {
+  const all = `${String(title ?? '')}｜${String(text ?? '')}`;
+  const warn = all.match(/已与\s*(\d+)\s*位[^，,。｜]{0,12}沟通[^｜]{0,6}还剩\s*(\d+)\s*次/);
+  if (warn && Number(warn[2]) > 0) {
+    return { kind: 'continue', used: Number(warn[1]), remaining: Number(warn[2]) };
+  }
+  const used = all.match(/已与\s*(\d+)\s*位[^，,。｜]{0,12}沟通/);
+  if (used || /沟通(上限|次数)|达到.{0,6}上限|明天再来/.test(all)) {
+    return { kind: 'done', used: used ? Number(used[1]) : undefined };
+  }
+  return null;
+}
+
+/** 轻提示（toast）里的「额度用完」 */
+const QUOTA_TOAST_RE = /(沟通|打招呼).{0,12}(上限|用完|次数)|今日.{0,8}(上限|次数)/;
 
 export interface GreetOutcome {
   ok: boolean;
@@ -16,12 +55,19 @@ export interface GreetOutcome {
   convName?: string;
   /** 发出后回读到的消息 */
   messages?: string[];
+  /** 平台在这次弹出的「沟通额度」口径（没弹过就没有） */
+  quota?: QuotaNotice;
 }
 
 /** 岗位详情页的地址 */
 export function detailUrl(job: Job): string {
-  const qs = new URLSearchParams({ securityId: job.securityId, lid: job.lid });
-  return `https://www.zhipin.com/job_detail/${job.jobId}.html?${qs}`;
+  // ⚠️ 空值**不拼**参数 —— 短链接（只有 jobId）也能正常打开详情页（实测），
+  //   拼成 `?securityId=&lid=` 反而可能让页面认不出。
+  const qs = new URLSearchParams();
+  if (job.securityId) qs.set('securityId', job.securityId);
+  if (job.lid) qs.set('lid', job.lid);
+  const q = qs.toString();
+  return `https://www.zhipin.com/job_detail/${job.jobId}.html${q ? '?' + q : ''}`;
 }
 
 /**
@@ -96,7 +142,7 @@ async function typeAndSend(
   tabId: number,
   greeting: string,
   reClick: () => Promise<void>,
-): Promise<{ ok: boolean; step?: string; detail?: string; convName?: string }> {
+): Promise<{ ok: boolean; step?: string; detail?: string; convName?: string; quota?: QuotaNotice }> {
   // ⚠️ 三步**各给各的预算**，不共用一个 deadline。
   //    之前的教训：弹窗出现得慢（点了 20 多秒才渲染好），
   //    共用预算时「等表面」把额度吃光，「写入」只剩几秒 ——
@@ -113,26 +159,137 @@ async function typeAndSend(
   //
   // ⚠️ **一次往返拿两个** —— 桥接是单飞的（一次只处理一个任务），
   //    并发问两个也只是排队，省不掉往返。以前这一步每 400 毫秒要花两趟。
-  const readSurfaces = async (): Promise<{ g: any; c: any }> => {
-    const both = await runPageFn('surfaces', { mode: 'state' }, { tabId }).catch(() => null);
-    if (both?.both) return { g: both.both.greet, c: both.both.chat };
-    // 扩展还没更新（没返回 both）→ 退回分别问两次
+  //    顺带把页面上的「提示」也带回来：提示弹窗 / 轻提示 / 滑块验证。
+  const readSurfaces = async (): Promise<{
+    g: any;
+    c: any;
+    notice: any;
+    toast: string;
+    captcha: boolean;
+  }> => {
+    const both: any = await runPageFn('surfaces', { mode: 'state' }, { tabId }).catch(() => null);
+    if (both?.both) {
+      return {
+        g: both.both.greet,
+        c: both.both.chat,
+        notice: both.notice ?? { open: false },
+        toast: String(both.toast ?? ''),
+        captcha: !!both.captcha,
+      };
+    }
+    // 扩展还没更新（没返回 both）→ 退回分别问两次（老版本扩展：没有提示信息）
     const [g, c] = await Promise.all([
       runPageFn('greet', { mode: 'state' }, { tabId }).catch(() => null),
       runPageFn('chat', { mode: 'state' }, { tabId }).catch(() => null),
     ]);
-    return { g, c };
+    return { g, c, notice: { open: false }, toast: '', captcha: false };
   };
+
+  /** 这个提示框是不是「沟通额度」那一类（标题 + 正文一起看） */
+  const quotaOf = (notice: any): QuotaNotice | null =>
+    classifyQuotaNotice(notice?.title, notice?.text);
 
   // ① 等「能发消息的地方」出现（弹窗 或 聊天页）。
   //    一直没动静 = 点击大概率没生效（页面 JS 未就绪，点击处理器还没挂上）→ 再点一次。
   //    判据是「两个表面都没出现」这个事实，不是猜时间。
+  //
+  //    ★ 期间平台可能先弹「温馨提示」（沟通额度提醒）—— 点它的「好」才继续，
+  //      不点就永远等不到聊天界面（2026-12-14 实测，120 位之后每次都这样）。
   let firstSeen: 'greet' | 'chat' | null = null;
+  /** 同一个文案的提示点过几次 —— 点了没用的别无限点 */
+  const noticeClicks = new Map<string, number>();
+  /** 点过「好」的提示文案 —— 超时的时候带上，别把「点过提示框」这个事实丢了 */
+  let clickedNotice = '';
+  /** 一共试过点几次提示框（含点不动的） */
+  let noticeTries = 0;
+  /** 这次见到的平台口径（提示框 / toast 里的「已与N位BOSS沟通」） */
+  let quotaSeen: QuotaNotice | undefined;
   for (;;) {
-    const { g, c } = await readSurfaces();
+    const { g, c, notice, toast, captcha } = await readSurfaces();
     if (g?.dialogOpen && g?.hasSend) { firstSeen = 'greet'; break; }
     if (c?.convName) convName = c.convName;
     if (c?.boxVisible && c?.hasInput) { firstSeen = 'chat'; break; }
+
+    if (captcha) {
+      return {
+        ok: false,
+        step: 'captcha',
+        detail: '页面弹出了滑块验证（zhipin 对高频访问触发）—— 去浏览器里手动过一下再跑',
+        convName,
+      };
+    }
+    if (toast && QUOTA_TOAST_RE.test(toast)) {
+      const used = String(toast).match(/已与\s*(\d+)\s*位/);
+      return {
+        ok: false,
+        step: 'quota-exhausted',
+        detail: `平台提示：${toast}`,
+        convName,
+        quota: { kind: 'done', used: used ? Number(used[1]) : undefined },
+      };
+    }
+    if (notice?.open) {
+      const text = String(notice.text ?? '');
+      const title = String(notice.title ?? '');
+      const btns = (notice.buttons ?? []).map((b: any) => String(b?.text ?? '')).join('/');
+      const quota = quotaOf(notice);
+      if (quota) quotaSeen = quota;
+      if (!quota) {
+        // 不认识的提示框（完善信息 / 开通会员 / 解除拉黑…）—— **不乱点**，交给用户
+        return {
+          ok: false,
+          step: 'notice-blocked',
+          detail: `页面弹出了提示框「${title}」：${text}${btns ? `（按钮：${btns}）` : ''} —— 不认识它，没点`,
+          convName,
+        };
+      }
+      if (quota.kind === 'done') {
+        // 硬上限：「您已达到沟通上限 / 您今天已与150位BOSS沟通，休息一下，明天再来吧～」
+        return {
+          ok: false,
+          step: 'quota-exhausted',
+          detail: `「${title}」${text}`,
+          convName,
+          quota,
+        };
+      }
+      const sure = (notice.buttons ?? []).some((b: any) => b?.sure);
+      if (!sure) {
+        return {
+          ok: false,
+          step: 'quota-exhausted',
+          detail: `平台的沟通额度提示没有可点的按钮：${text}`,
+          convName,
+          quota: { kind: 'done', used: quota.used },
+        };
+      }
+      const n = noticeClicks.get(text) ?? 0;
+      // 点成功最多 2 次；点不动的（对不上文案 / 找不到按钮）最多试 4 次，别每 400ms 一直试
+      if (n < 2 && noticeTries < 4) {
+        noticeTries++;
+        const r: any = await runPageFn(
+          'surfaces',
+          { mode: 'notice-click', expect: text },
+          { tabId },
+        ).catch(() => null);
+        if (r?.ok) {
+          noticeClicks.set(text, n + 1);
+          clickedNotice = text;
+        }
+      }
+      // 有提示框在的时候别去重点「立即沟通」—— 点「好」之后页面自己会重新发起
+      if (Date.now() >= surfaceDeadline) {
+        return {
+          ok: false,
+          step: 'greet-surface-not-ready',
+          detail: `点了提示框的「好」之后，弹窗和聊天页还是没出现（提示：${text}）`,
+          convName,
+          quota: quotaSeen,
+        };
+      }
+      await sleep(POLL_MS);
+      continue;
+    }
     // ⚠️ **12 秒才考虑重试点**（原来 6 秒）—— 弹窗实测要 20 多秒才渲染好，
     //    6 秒时第一次点击往往还在「打开中」，这时候再点一下
     //    可能把刚开的弹窗点没了、或者开出第二个会话。
@@ -142,7 +299,15 @@ async function typeAndSend(
       reClicked = true;
     }
     if (Date.now() >= surfaceDeadline) {
-      return { ok: false, step: 'greet-surface-not-ready', detail: '点了按钮，但弹窗和聊天页都没出现', convName };
+      return {
+        ok: false,
+        step: 'greet-surface-not-ready',
+        detail:
+          '点了按钮，但弹窗和聊天页都没出现' +
+          (clickedNotice ? `（期间点过提示框的「好」：${clickedNotice}）` : ''),
+        convName,
+        quota: quotaSeen,
+      };
     }
     await sleep(POLL_MS);
   }
@@ -191,7 +356,7 @@ async function typeAndSend(
     const ready = mode === 'greet' ? st?.sendReady : st?.submitReady;
     if (ready) {
       const sent = await runPageFn(mode, { mode: mode === 'greet' ? 'send' : 'submit' }, { tabId }).catch(() => null);
-      if (sent?.ok) return { ok: true, convName };
+      if (sent?.ok) return { ok: true, convName, quota: quotaSeen };
       return { ok: false, step: sent?.step ?? 'send-failed', convName };
     }
     if (!stillThere) {
@@ -262,9 +427,11 @@ export async function greetInPage(
       out.step = r.step;
       out.detail = r.detail;
       out.convName = r.convName;
+      out.quota = r.quota;
       return out;
     }
     out.convName = r.convName;
+    out.quota = r.quota;
 
     // 服务端确认
     if (verify) {
@@ -312,6 +479,29 @@ export async function verifyGreeting(
   sessions?: ChatSession[],
   opt: { maxCandidates?: number } = {},
 ): Promise<boolean> {
+  const head = greeting.slice(0, 12);
+
+  // ★★ **精确路径（有 bossId 就走这条）**：`historyMsg?bossId=<这个岗位的 HR>` ——
+  //   一次轻请求，直接看这句话在不在**这个 HR 的会话**里。
+  //
+  //   为什么要换掉下面那条「按名字匹配会话列表」的路（2026-12-14 实测）：
+  //   · `enrich:'none'` 的列表项**没有 name / jobName 字段**（实测 1028 条全空），
+  //     过滤条件里的 `!s.name || !s.jobName` 直接放行 → 等于**全通过**；
+  //   · 于是实际只查了列表最前面 2 个会话 —— 有 HR 回消息把新会话挤到第 3 位，
+  //     就会把「没发出去」误判成 not-sent；反过来也会把别人的会话当成「发出去了」。
+  //   · 而且为了拿到新会话还得刷 1~2 次**全量会话列表**（重接口，最容易被风控盯上）。
+  if (job.bossId) {
+    try {
+      const res: any = await client.request(HISTORY_PATH, { method: 'GET', query: { bossId: job.bossId } });
+      const msgs: any[] = res?.zpData?.messages ?? [];
+      return msgs.some((m) => String(m?.body?.text ?? '').includes(head));
+    } catch (e) {
+      // code=19「参数值错误」= 这个 HR 还没有会话（点「立即沟通」没生效）→ 确实没发出去
+      if ((e as any)?.code === 19) return false;
+      // 其它错误（风控 / 网络）→ 落到下面的旧路径兜底
+    }
+  }
+
   let list: ChatSession[];
   try {
     list = sessions ?? (await listSessions(client, { labelId: 0, enrich: 'none' }));
@@ -326,7 +516,6 @@ export async function verifyGreeting(
   });
   if (!cands.length) return false;
 
-  const head = greeting.slice(0, 12);
   // ⚠️ **候选要封顶** —— bossName / 岗位名 为空时，上面的过滤对
   //    **全部**会话都成立（几百条），每个候选一次 historyMsg
   //    就是几百次请求。列表按最近活跃排序，取最前面几个足够。
