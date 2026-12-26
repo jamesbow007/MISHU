@@ -212,7 +212,11 @@ export async function listExpects(): Promise<ExpectItem[]> {
   const json = await pageApiJson(url);
   assertNotBlocked(json, url);
   const list = json?.zpData?.expectList;
-  if (!Array.isArray(list)) return [];
+  if (!Array.isArray(list)) {
+    const code = json?.code ?? '?';
+    const msg = String(json?.message ?? json?.msg ?? '').slice(0, 120);
+    throw new Error(`期望列表返回异常（code=${code}${msg ? `，${msg}` : ''}）`);
+  }
   return list.map((e: any) => ({
     encryptId: String(e?.encryptId ?? ''),
     positionName: String(e?.positionName ?? ''),

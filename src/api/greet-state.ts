@@ -136,7 +136,6 @@ export interface JudgementCacheEntry {
   at: number; jobName: string; company: string; worth: boolean; score: number;
   reason: string; greeting: string;
   profileSig?: string;            // 判断时的简历指纹 —— 简历改了缓存作废
-  job?: Record<string, any>;      // 岗位元数据（--pick 补投时不在列表里也能用）
 }
 
 export function loadJudgeCache(): Record<string, JudgementCacheEntry> {

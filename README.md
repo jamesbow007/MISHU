@@ -75,7 +75,6 @@ npm run greet                  # 实跑，常驻，Ctrl+C 停
 | `--once` | 只跑一轮 |
 | `--dry-run` | 只看判断和文案，不发 |
 | `--limit N` | 本轮最多打 N 个招呼 |
-| `--pick <jobId>` | 只处理指定岗位（补投用） |
 
 日志：`data/greet.log`（`tail -f` 实时跟）。
 

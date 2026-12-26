@@ -1,4 +1,4 @@
-/** 主动打招呼（npm run greet）：推荐岗位 → 模型判断+写开场白 → 页面发送 → 服务端确认。参数：--dry-run / --once / --limit N / --pick <jobId> */
+/** 主动打招呼（npm run greet）：推荐岗位 → 模型判断+写开场白 → 页面发送 → 服务端确认。参数：--dry-run / --once / --limit N */
 import fs from 'node:fs';
 import path from 'node:path';
 import { bridge, bridgeStatus } from '../api/bridge.js';
@@ -18,8 +18,9 @@ import { sleep } from '../api/util.js';
 
 const LOG_FILE = path.join(DATA_DIR, 'greet.log');
 const EXPECT_CACHE_FILE = path.join(DATA_DIR, 'greet-expects.json');
+/** 期望项接口失败时，最多沿用多久前的缓存 */
+const EXPECT_FALLBACK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const LOCK_FILE = path.join(DATA_DIR, 'greet.lock');
-const EXPECT_TTL_MS = 6 * 60 * 60 * 1000;
 /** 平台把整条路拦死的失败 —— 遇到就收工，不拿下一个岗位去白烧模型调用 */
 const BLOCKING_STEPS = new Set(['quota-exhausted', 'notice-blocked', 'captcha']);
 /** 连续这么多次没发出去就收工（平台多半在限流） */
@@ -76,7 +77,12 @@ async function collectJobs(cfg: GreetConfig): Promise<Job[]> {
   const out = new Map<string, Job>();
   try {
     const expects = await loadExpects();
-    log(`期望工作 ${expects.length} 项：${expects.map((e) => `${e.positionName}（${e.locationName}）`).join('、') || '（没设）'}`);
+    if (!expects.length) {
+      log('⚠️ 当前没有期望岗位 —— 请先到 BOSS 直聘「求职期望」添加期望岗位，本轮不投递。');
+      stopAll = '没有期望岗位，请先在 BOSS 直聘添加期望岗位后再运行';
+      return [];
+    }
+    log(`期望工作 ${expects.length} 项：${expects.map((e) => `${e.positionName}（${e.locationName}）`).join('、')}`);
     for (const e of expects) {
       let blocked = false;
       for (let p = 1; p <= cfg.pages; p++) {
@@ -97,21 +103,33 @@ async function collectJobs(cfg: GreetConfig): Promise<Job[]> {
   return [...out.values()];
 }
 
-/** 期望项缓存 6 小时（列表请求是稀缺资源） */
+/** 期望项每轮现取（BOSS 上删改期望要立刻反映到日志和推荐）；只有取不到且缓存未超过上限时才退回缓存 */
 async function loadExpects(): Promise<Awaited<ReturnType<typeof listExpects>>> {
   try {
-    const c = JSON.parse(fs.readFileSync(EXPECT_CACHE_FILE, 'utf8'));
-    if (c?.at && Date.now() - c.at < EXPECT_TTL_MS && Array.isArray(c.list) && c.list.length) {
-      log(`  期望项用缓存（${c.list.length} 项，${Math.round((Date.now() - c.at) / 60000)} 分钟前取的）`);
-      return c.list;
+    const list = await listExpects();
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(EXPECT_CACHE_FILE, JSON.stringify({ at: Date.now(), list }), 'utf8');
+    } catch { /* 忽略 */ }
+    return list;
+  } catch (e) {
+    if (e instanceof RateLimitedError) throw e;
+    let cached: { at?: number; list?: unknown } | null = null;
+    try { cached = JSON.parse(fs.readFileSync(EXPECT_CACHE_FILE, 'utf8')); } catch { /* 没有缓存 */ }
+    if (cached && Array.isArray(cached.list) && cached.list.length > 0) {
+      const at = Number(cached.at ?? 0);
+      const age = Date.now() - at;
+      if (Number.isFinite(at) && at > 0 && age >= 0 && age < EXPECT_FALLBACK_MAX_AGE_MS) {
+        const mins = Math.max(0, Math.round(age / 60000));
+        log(`  ⚠️ 读期望项失败（${(e as Error).message}）—— 沿用上次缓存（${cached.list.length} 项，${mins} 分钟前取的）`);
+        return cached.list;
+      }
+      if (Number.isFinite(at) && at > 0 && age >= EXPECT_FALLBACK_MAX_AGE_MS) {
+        log(`  ⚠️ 读期望项失败（${(e as Error).message}）—— 上次缓存已过期（${Math.round(age / 60000)} 分钟前取的），不沿用`);
+      }
     }
-  } catch { /* 没有缓存 */ }
-  const list = await listExpects();
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(EXPECT_CACHE_FILE, JSON.stringify({ at: Date.now(), list }), 'utf8');
-  } catch { /* 忽略 */ }
-  return list;
+    throw e;
+  }
 }
 
 /** 粗筛只挡已经联系过的（按 HR + 岗位去重），其余交给模型按 JD 内容判断 */
@@ -136,7 +154,7 @@ function platformExhausted(state: GreetState, inLoop: boolean): boolean {
 
 /* ---------------- 一轮 ---------------- */
 
-interface RoundOpts { dryRun: boolean; limit: number; pick?: string; }
+interface RoundOpts { dryRun: boolean; limit: number; }
 
 async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
   const state = loadGreetState();
@@ -159,6 +177,7 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
 
   log('收集岗位…');
   const all = await collectJobs(cfg);
+  if (stopAll) return;
   log(`  合计 ${all.length} 条（去重后）`);
   backfillBosses(state, all); // 必须在粗筛之前（按人去重先查 bosses 表）
   const { kept, dropped } = filterJobs(all, cfg, state);
@@ -181,7 +200,7 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
 
   let judged = 0, worthCount = 0, sentCount = 0, skipped = 0, consecutiveFails = 0, lastGreetAt = 0;
   let currentPage: JobPage | null = null;
-  /** 本轮已联系过的 HR（历史冷却归粗筛；--pick 要绕过历史冷却补投） */
+  /** 本轮已联系过的 HR（历史冷却归粗筛） */
   const greetedBossesThisRound = new Set<string>();
   roundTabId = null;
   roundTabsBefore = await tabIdsSnapshot();
@@ -197,19 +216,7 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
   };
 
   let todo: Job[] = kept;
-  if (opts.pick) {
-    const inList = kept.find((j) => j.jobId === opts.pick);
-    const cachedJob = cache[opts.pick]?.job as Job | undefined;
-    if (inList) todo = [inList];
-    else if (cachedJob?.jobId) {
-      const bossId = cachedJob.bossId || state.greeted[opts.pick]?.bossId;
-      todo = [bossId && bossId !== cachedJob.bossId ? { ...cachedJob, bossId } : cachedJob];
-      log('（指定的岗位这一轮不在推荐列表里 —— 用判断缓存里的岗位信息补投）');
-    } else {
-      log(`⚠️ 指定的岗位 ${opts.pick} 不在「值得投」的名单里，也不在判断缓存里 —— 什么也不做。`);
-      return;
-    }
-  } else if (cfg.candidates > 0 && kept.length > cfg.candidates) {
+  if (cfg.candidates > 0 && kept.length > cfg.candidates) {
     log(`  候选上限 ${cfg.candidates} 条 —— 只处理前 ${cfg.candidates} 条`);
     todo = kept.slice(0, cfg.candidates);
   }
@@ -255,7 +262,7 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
       judged++;
       if (r.error) { log(`  ⚠️ 模型没给出结论（${r.reason}）—— 不缓存，下轮再问`); currentPage = null; continue; }
       j = r;
-      cache[job.jobId] = { at: Date.now(), jobName: job.name, company: job.company, worth: r.worth, score: r.score, reason: r.reason, greeting: r.greeting, profileSig: sig, job: { ...job } };
+      cache[job.jobId] = { at: Date.now(), jobName: job.name, company: job.company, worth: r.worth, score: r.score, reason: r.reason, greeting: r.greeting, profileSig: sig };
       saveJudgeCache(cache); // 判完即落盘，防 Ctrl+C 丢失
     }
     if (!j) continue;
@@ -369,7 +376,7 @@ async function main() {
   if (!acquireLock()) { console.error('❌ 已经有一个 greet 在跑（data/greet.lock）—— 同跑两个会用旧状态互相覆盖记录。'); process.exit(1); }
 
   const dryRun = has('--dry-run'), once = has('--once');
-  const limit = num('--limit', 0), pick = valOf('--pick');
+  const limit = num('--limit', 0);
   const cfg = loadGreetConfig();
   const llm = loadLlmConfig();
   if (!llm) { console.error('❌ 没配大模型。\n' + llmMissingHint()); process.exit(1); }
@@ -391,7 +398,7 @@ async function main() {
     return;
   }
 
-  const opts: RoundOpts = { dryRun, limit, pick };
+  const opts: RoundOpts = { dryRun, limit };
   const safeRound = async () => {
     try { await runRound(cfg, llm, opts); }
     catch (e) { log('❌ 本轮出错：' + (e as Error).message); }
