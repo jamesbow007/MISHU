@@ -125,15 +125,18 @@ export function trim(s: string): string {
  */
 export const MAX_TOOL_RESULT_CHARS = 6000;
 
-export function truncateToolResult(text: string): string {
+export function truncateToolResult(text: string, hint?: string): string {
   const s = String(text ?? '');
   if (s.length <= MAX_TOOL_RESULT_CHARS) return s;
   const head = Math.floor(MAX_TOOL_RESULT_CHARS * 0.45);
   const tail = Math.floor(MAX_TOOL_RESULT_CHARS * 0.35);
   const cut = s.length - head - tail;
+  // ★ 提示语由调用方按**这个工具真实拥有的参数**给 —— 固定写「最多几个」会误导
+  //   （read_chat 的参数叫「最多几条」，没有条数参数的工具照着调会撞参数校验）
+  const tip = hint?.trim() || '换更具体的条件或翻页再调一次';
   return (
     s.slice(0, head) +
-    `\n\n…（中间 ${cut} 字已省略；要看全可以把「最多几个」调小再调一次）…\n\n` +
+    `\n\n…（中间 ${cut} 字已省略；要看全可以${tip}）…\n\n` +
     s.slice(s.length - tail)
   );
 }

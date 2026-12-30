@@ -24,10 +24,14 @@ docs/
 .vscode/
 .idea/
 # Claude Code 的**本机私有**设置（个人权限、禁用的 MCP …）
-# 共享的 .claude/settings.json 要进仓库，只有 local 这份不进
-.claude/settings.local.json
+.claude/
 .DS_Store
 Thumbs.db
 
 # TypeScript
 *.tsbuildinfo
+
+# 项目记忆（本地维护，不随仓库走）
+AGENTS.md
+memory/
+

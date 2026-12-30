@@ -38,6 +38,22 @@ export interface SearchEntry {
   company: string;
 }
 
+/**
+ * MCP 工具注解 —— 告诉客户端这个工具是否会修改环境、是否有不可逆副作用。
+ *
+ * 字段含义与 MCP 规范一致（都只是 hint，客户端可以据此决定要不要向用户确认）。
+ */
+export interface ToolAnnotations {
+  /** 只读：不修改任何环境状态 */
+  readOnlyHint?: boolean;
+  /** 破坏性：可能产生不可撤销的外部副作用（发消息、投简历） */
+  destructiveHint?: boolean;
+  /** 幂等：同参数重复调用不会产生额外影响 */
+  idempotentHint?: boolean;
+  /** 与开放外部世界交互（BOSS 平台） */
+  openWorldHint?: boolean;
+}
+
 export interface ToolContext {
   /** 把进度推给用户（对话框里显示） */
   status: (text: string) => void;
@@ -46,8 +62,8 @@ export interface ToolContext {
   /**
    * 向用户要一个决定（勾选 / 确认）。
    *
-   * ⚠️ 现在还没有 —— 写工具还没做。等做写工具时补上（agent 骨架里的卡片机制）。
-   * 只读工具不需要它，所以工具层不依赖会话对象。
+   * ⚠️ MCP 路径没有这个能力 —— 不可逆写操作由 MCP 客户端根据 annotations
+   *    （destructiveHint）自行向用户确认；以后本地 Agent 主循环若需要确认卡片再实现。
    */
   ask?: (card: { kind: 'checkboxes' | 'confirm'; title: string; options?: any[]; body?: string }) => Promise<any>;
 }
@@ -63,6 +79,8 @@ export interface ToolDef<P = any> {
   name: string;
   /** 中文名 —— 给人看、提示词里用；模型靠 description 理解它对应哪个功能 */
   label: string;
+  /** MCP 工具注解 —— 是否只读 / 是否有不可逆副作用 */
+  annotations: ToolAnnotations;
   /** 给模型看的：什么时候用、前置条件、副作用 */
   description: string;
   /** JSON Schema —— 模型按这个填参数 */

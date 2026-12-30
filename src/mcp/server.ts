@@ -1,5 +1,5 @@
 /**
- * MISHU 的 MCP server —— 把 8 个只读工具暴露给任意 MCP 客户端
+ * MISHU 的 MCP server —— 把 agent 工具层的工具暴露给任意 MCP 客户端
  * （Claude Code、别的 MCP 客户端、乃至以后接别的 agent）。
  *
  * ★ **stdio 传输的 stdout 是协议通道** —— 往 stdout 打一个字的日志，
@@ -31,7 +31,7 @@ import { bridge, bridgeStatus } from '../api/bridge.js';
 import { sleep } from '../api/util.js';
 import { ZHIPIN_TOOLS } from '../agent/tools/registry.js';
 import { truncateToolResult } from '../agent/tools/format.js';
-import type { ToolContext } from '../agent/tools/types.js';
+import type { ToolContext, ToolDef } from '../agent/tools/types.js';
 
 /** 日志一律走 stderr —— stdout 是协议通道 */
 function log(...args: unknown[]): void {
@@ -46,6 +46,19 @@ function log(...args: unknown[]): void {
  *   agent 常是「先搜一批 → 再逐个看详情」，两次调用之间必须传得过去。
  */
 const scratch: Record<string, any> = {};
+
+/**
+ * 结果被截断时，该让调用方怎么缩小范围 —— **按这个工具真实拥有的参数说**。
+ *
+ * ⚠️ 原来固定写「把「最多几个」调小再调一次」，但 read_chat 的参数叫「最多几条」、
+ *    没有条数参数的工具照着调会撞 `additionalProperties: false` 的参数校验失败。
+ */
+function shrinkHint(tool: ToolDef): string {
+  const props = ((tool.parameters as any)?.properties ?? {}) as Record<string, unknown>;
+  if ('最多几个' in props) return '把「最多几个」调小再调一次';
+  if ('最多几条' in props) return '把「最多几条」调小再调一次';
+  return '换更具体的条件或翻页再调一次';
+}
 
 /**
  * 调工具前的预检 —— **把「等不到扩展」从「挂几分钟」变成「几秒内说清楚」**。
@@ -160,6 +173,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     description: `【${t.label}】${t.description}`,
     // 工具层本来就是 JSON Schema，直接用 —— 不做 Zod 转换（少一层失真）
     inputSchema: t.parameters as { type: 'object' },
+    // ★ 读写风险注解原样透传（readOnlyHint / destructiveHint …）
+    annotations: t.annotations,
   })),
 }));
 
@@ -207,7 +222,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       // ★ 截断保护 —— 工具层有 6000 字上限，但那是给主循环用的；
       //   MCP 这条路必须自己截（实测「搜索岗位」能返回 17000+ 字）。
       //   不截的话会全量灌进上下文，行为还取决于客户端怎么截 —— 不可控。
-      const text = truncateToolResult(raw);
+      const text = truncateToolResult(raw, shrinkHint(tool));
       if (text !== raw) {
         log(`  · 输出 ${raw.length} 字 → 截到 ${text.length} 字`);
       }

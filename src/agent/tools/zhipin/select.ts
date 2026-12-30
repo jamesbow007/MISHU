@@ -1,21 +1,26 @@
 /**
  * 「选定对话框」—— 打开一个聊天框，把它设为**当前对话框**。
  *
- * ★★ 之后的「写招呼语」「发消息」「发附件简历」都针对这个对话框，
+ * ★★ 之后的「发消息」「发附件简历」都针对这个对话框，
  *   不再各自带岗位定位参数 —— 定位是这里的事，一次选定，处处可用。
  *   （这正是 zhipin 自己的交互模型：进入一个对话框，之后一切都在这个框里。）
  *
  * ★ **不区分「立即沟通」还是「继续沟通」** —— 有按钮就点，直接跳转。
- *   点完返回**最近的聊天记录**：如果用户自己开了自动招呼语，
- *   平台自动发的那条就作为聊天记录返回 —— 发没发、发了什么，记录里有数，
- *   这个工具不做解读、不替用户决定下一步。
+ *   只返回岗位/HR 信息和关系阶段，**不返回聊天记录**（省 token；要记录用「看聊天记录」）。
  */
 import { createBrowserClient } from '../../../api/browser-client.js';
 import type { BossClient } from '../../../api/client.js';
 import { CHAT_URL } from '../../../api/constants.js';
 import { openJobPage } from '../../../api/greet.js';
-import { enrichSessions, listMessages, listSessions, type ChatSession } from '../../../api/messages.js';
-import { runPageFn, runPageFnFull, closeTabs, closeTabsOpenedSince, tabIdsSnapshot } from '../../../api/page-transport.js';
+import { enrichSessions, listSessions, type ChatSession } from '../../../api/messages.js';
+import {
+  runPageFn,
+  runPageFnFull,
+  closeTabs,
+  closeTabsOpenedSince,
+  listChatTabs,
+  tabIdsSnapshot,
+} from '../../../api/page-transport.js';
 import { sleep } from '../../../api/util.js';
 import { fields, jobLinkShort, trim } from '../format.js';
 import type { ToolDef, ToolContext } from '../types.js';
@@ -80,25 +85,42 @@ async function findSession(
   return cands[0] ?? null;
 }
 
-/** 拉最近的聊天记录（服务端为准；拉不到返回空） */
-async function recentMessages(
-  client: BossClient,
-  session: ChatSession | null,
-  limit = 10,
-): Promise<{ who: string; time: string; text: string }[]> {
-  if (!session) return [];
-  try {
-    const msgs = await listMessages(client, session, { limit });
-    // ⚠️ listMessages 返回的是**新→旧**（服务端倒序）—— 这里统一成**旧→新**
-    //   （跟 read_chat 一致，像聊天窗口从上往下看）
-    return msgs.reverse().map((m) => ({
-      who: m.from === 'me' ? '我' : m.from === 'peer' ? 'HR' : '系统',
-      time: m.time ? new Date(m.time).toLocaleString('zh-CN', { hour12: false }) : '',
-      text: String(m.text ?? '').trim(),
-    }));
-  } catch {
-    return [];
-  }
+/** BOSS 聊天页的地址判据（和扩展端 closeLeakedTabsData 同一套） */
+const CHAT_URL_RE = /^https:\/\/([^/]+\.)?zhipin\.com\/web\/geek\/chat/;
+
+/**
+ * 收掉「上一个对话框」留下的聊天页 —— 保证同一时刻只有当前选定的那个聊天页。
+ *
+ * ★ 为什么需要：select_chat 每次都用 `own + keep` 新开一个聊天页，扩展不会关它
+ *   （keep 为真），而 `ctx.state.currentChatTabs` 以前**只写不读** ——
+ *   实测（2026-12-30）连续 3 次 select_chat 就多出 3 个聊天页标签，发 5 份简历留 5 个。
+ *
+ * ⚠️ 四条护栏（关错页的代价远大于漏关）：
+ *   ① 只关**账本里记的**（我们自己开的），绝不按「所有聊天页」去关
+ *   ② 复核地址仍是 BOSS 聊天页 —— 用户可能已经把它导航到别处
+ *   ③ 跳过当前窗口的活跃标签（用户正在看）和守护进程的固定页
+ *   ④ 拿不到标签页清单 → 一个都不关
+ *
+ * ★ 时机：**新对话框选定成功之后**才收 —— 选失败时旧的还能用。
+ *   不在写工具发完就收：send_message / send_resume 失败时还要在同一页重试。
+ */
+async function closePreviousChatTabs(previous: number[], keepTabId: number | null): Promise<number> {
+  const ids = [...new Set((previous ?? []).filter((n) => Number.isFinite(n) && n > 0))].filter(
+    (id) => id !== keepTabId,
+  );
+  if (!ids.length) return 0;
+  const info = await listChatTabs().catch(() => null);
+  if (!info) return 0;
+  const byId = new Map(info.tabs.map((t) => [t.id, t]));
+  const targets = ids.filter((id) => {
+    const t = byId.get(id);
+    if (!t) return false; // 已经没了
+    if (t.active) return false; // 用户正在看
+    if (info.pinTabId && t.id === info.pinTabId) return false; // 守护进程的固定页
+    return CHAT_URL_RE.test(String(t.url ?? ''));
+  });
+  if (!targets.length) return 0;
+  return closeTabs(targets).catch(() => 0);
 }
 
 /** relationType → 平台语义（与 chat.ts 的 RELATION 同一套口径） */
@@ -107,7 +129,7 @@ const RELATION_LABEL: Record<number, string> = {
 };
 
 export interface SelectChatArgs {
-  /** 岗位详情页链接（搜索/评估/看聊天记录的返回里都有） */
+  /** 岗位详情页链接（搜索/推荐/看聊天记录的返回里都有） */
   岗位链接?: string;
   /** 已有会话的 key（「看会话列表」的返回里有）—— 对已有会话用这个最直接 */
   会话key?: string;
@@ -116,22 +138,33 @@ export interface SelectChatArgs {
 export const selectChat: ToolDef<SelectChatArgs> = {
   name: 'select_chat',
   label: '选定对话框',
+  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   description:
-    '打开一个聊天框并把它设为**当前对话框** —— 之后的「写招呼语」「发消息」「发附件简历」都针对它，' +
-    '不再需要传岗位信息。返回岗位/HR 信息和**最近的聊天记录**' +
-    '（如果平台开了自动招呼语，点进去时自动发的那条就在记录里）。' +
+    '打开一个聊天框并把它设为**当前对话框** —— 之后的「发消息」「发附件简历」都针对它，' +
+    '不再需要传岗位信息。只返回岗位/HR 信息和关系阶段（**不返回聊天记录** —— ' +
+    '要记录就调「看聊天记录」）。' +
     '定位方式（二选一）：已有会话传「会话key」；还没聊过的岗位传「岗位链接」—— ' +
     '没聊过的会点「立即沟通」建立会话（**只建立、不发消息**）。' +
-    '★ 想发消息或发简历，先选定对话框。',
+    '★ 想发消息或发简历，先选定对话框。' +
+    '选定新对话框时会自动关掉上一个由本工具打开的聊天页（同一时刻只保留当前这一个）。',
   parameters: {
     type: 'object',
     properties: {
-      岗位链接: { type: 'string', description: '岗位详情页链接（从「搜索岗位」「评估岗位匹配度」「看聊天记录」的返回里拿）' },
+      岗位链接: { type: 'string', description: '岗位详情页链接（从「搜索岗位」「看聊天记录」的返回里拿）' },
       会话key: { type: 'string', description: '已有会话的 key（「看会话列表」的返回里有）' },
     },
+    // ★ 二选一：两个都不传、或都传，schema 层面就不该算合法调用
+    anyOf: [{ required: ['会话key'] }, { required: ['岗位链接'] }],
     additionalProperties: false,
   },
   handler: async (args, ctx) => {
+    // ★ 两个都传是**歧义**（会话 key 和岗位链接可能指向不同对象）—— 明确拒掉，不静默挑一个
+    if (args.会话key && args.岗位链接) {
+      return (
+        '「会话key」和「岗位链接」只能传一个 —— 两个都传会有歧义，没法确定你要选哪个。' +
+        '已有会话传「会话key」；还没聊过的岗位传「岗位链接」。'
+      );
+    }
     const client = await createBrowserClient();
     const lines: string[] = [];
     const tabsBefore = await tabIdsSnapshot();
@@ -180,14 +213,16 @@ export const selectChat: ToolDef<SelectChatArgs> = {
       //   必须先补一次详情（1 次请求），否则拼出的是 job_detail/.html 废链接
       //   （实测 2026-11-23 被抓过）。
       await enrichSessions(client, [session], [session.key]).catch(() => {});
-      //   → 拼出岗位链接存进上下文，「看聊天记录 → 看岗位详情 → 写招呼语」才能串起来。
+      //   → 拼出岗位链接存进上下文，「看聊天记录 → 看岗位详情 → 选定对话框」才能串起来。
       const jobLinkStr = jobLinkShort({ jobId: String((session.raw as any)?.encryptJobId ?? '') });
       const chat: CurrentChat = {
         tabId,
         surface: 'chat',
         jobName: String((session.raw as any)?.jobName ?? session.jobName ?? ''),
         company: String(session.brandName ?? ''),
-        hrName: String(session.name ?? ''),
+        // ⚠️ 会话列表的 name 可能是空的（实测：读聊天记录时标题显示「(未命名)」）——
+        //   空了就用页面会话头的名字兜底，否则发送前的身份核对永远无从做起
+        hrName: String(session.name ?? '') || convName,
         salary: String((session.raw as any)?.jobSalary ?? (session.raw as any)?.salaryDesc ?? ''),
         jobId: String((session.raw as any)?.encryptJobId ?? ''),
         jobLink: jobLinkStr,
@@ -195,13 +230,17 @@ export const selectChat: ToolDef<SelectChatArgs> = {
         alreadyTalked: true,
         sessionKey: session.key,
       };
+      const previousTabs = (ctx.state.currentChatTabs as number[] | undefined) ?? [];
       ctx.state.currentChat = chat;
       ctx.state.currentChatTabs = myTabs;
+      // ★ 换对话框 → 上一个自开的聊天页收掉（只留当前这一个）
+      await closePreviousChatTabs(previousTabs, tabId).catch(() => 0);
 
-      const msgs = await recentMessages(client, session);
-      ctx.state.currentChat = chat;
       lines.push(`✅ 已选定对话框：${fields('HR', chat.hrName, '公司', chat.company, '岗位', chat.jobName)}`);
       if (jobLinkStr) lines.push(`岗位链接 ${jobLinkStr}`);
+      if (!chat.hrName) {
+        lines.push('⚠️ 没读到 HR 名字（会话列表和页面会话头都没有）—— 之后「发消息」「发附件简历」会被拦下，先确认页面正常。');
+      }
       // 关系阶段（平台语义，不写「谁发起」的归因 —— relationType 会随交互翻转）
       const rel = Number((session.raw as any)?.relationType ?? 0);
       const 关系 =
@@ -216,14 +255,7 @@ export const selectChat: ToolDef<SelectChatArgs> = {
                 : '';
       if (关系) lines.push(`关系阶段 ${关系}`);
       lines.push('');
-      lines.push(`—— 最近的聊天记录（${msgs.length} 条）——`);
-      if (msgs.length) {
-        for (const m of msgs) lines.push(`${m.who}（${m.time}）：${m.text}`);
-      } else {
-        lines.push('（服务端没拉到记录 —— 会话可能是刚建立的）');
-      }
-      lines.push('');
-      lines.push('之后的「写招呼语」「发消息」「发附件简历」都针对这个对话框。');
+      lines.push('之后的「发消息」「发附件简历」都针对这个对话框。要聊天记录就调「看聊天记录」。');
       return trim(lines.join('\n'));
     }
 
@@ -242,6 +274,9 @@ export const selectChat: ToolDef<SelectChatArgs> = {
       let tabId: number | null = null;
       let surface: 'chat' | 'greet';
       let alreadyTalked = detail.alreadyTalked;
+      /** 页面会话头显示的名字 —— 会话列表/详情页给不出 HR 名字时用它兜底
+       *  （发送前要靠它核对「现在这个会话还是不是选定的那个人」，名字空了就核对不了） */
+      let pageConvName = '';
       /** ★ 本次调用是否**新建**了会话（与「之前就聊过」是两个量，2026-11-23 测试组 D 实测抓出） */
       let 本次新建会话 = false;
 
@@ -259,6 +294,7 @@ export const selectChat: ToolDef<SelectChatArgs> = {
           surface = 'chat';
           if (tabId) myTabs.push(tabId);
           const st: any = opened.data ?? {};
+          pageConvName = String(st.convName ?? '').trim();
           if (!st?.boxVisible) {
             return `聊天页开了但输入框不可见（会话可能没打开）。没有选定 —— 重试一次，或用「看会话列表」的会话 key 定位。`;
           }
@@ -281,7 +317,7 @@ export const selectChat: ToolDef<SelectChatArgs> = {
             await sleep(1000);
           }
           // ★ 点击本身可能建立会话；如果平台开了自动招呼语，此刻平台可能已经把固定语发出去了
-          //   —— 不在这里解读，往下拉聊天记录时它自然会出现。
+          //   —— 不在这里解读，要看发出去没有就调「看聊天记录」。
           const waited = await waitChatSurface(tabId!);
           if (!waited.surface) {
             return (
@@ -290,6 +326,7 @@ export const selectChat: ToolDef<SelectChatArgs> = {
             );
           }
           surface = waited.surface;
+          pageConvName = String(waited.convName ?? '').trim();
           // ⚠️⚠️ **这里不能改 alreadyTalked** ——
           //   「落到聊天页」≠「之前就聊过」：点「立即沟通」之后平台会把页面
           //   **导航到聊天页**（不是弹窗），这是**本次建立会话**的表现。
@@ -303,24 +340,16 @@ export const selectChat: ToolDef<SelectChatArgs> = {
           本次新建会话 = true;
         }
 
-        // 找对应会话（拉聊天记录用；刚建立的会话也可能已经在列表里）
-        ctx.status('拉最近的聊天记录…');
+        // 找对应会话（拿 sessionKey 用；刚建立的会话也可能已经在列表里）
+        ctx.status('匹配会话…');
         const session = await findSession(client, jobName, detail.bossName);
-        const msgs = await recentMessages(client, session);
-        if (!session && surface === 'chat' && tabId) {
-          // 服务端找不到会话 → 退回页面上读的那几条
-          const cs: any = await runPageFn('chat', { mode: 'state' }, { tabId, keep: true, timeoutMs: 10_000 }).catch(() => null);
-          if (Array.isArray(cs?.messages) && cs.messages.length) {
-            cs.messages.forEach((t: string) => msgs.push({ who: '?', time: '', text: String(t) }));
-          }
-        }
 
         const chat: CurrentChat = {
           tabId,
           surface,
           jobName,
           company: detail.companyName,
-          hrName: detail.bossName,
+          hrName: detail.bossName || pageConvName,
           salary: detail.salary,
           jobId: job.jobId,
           jobLink: jobLinkShort(job),
@@ -328,12 +357,17 @@ export const selectChat: ToolDef<SelectChatArgs> = {
           alreadyTalked,
           ...(session ? { sessionKey: session.key } : {}),
         };
+        const previousTabs = (ctx.state.currentChatTabs as number[] | undefined) ?? [];
         ctx.state.currentChat = chat;
-        // 自己开的 tab 记下来 —— 交给后续工具用（发完消息再收），这里不关
+        // 自己开的 tab 记下来（当前对话框要用）；上一个对话框的聊天页在这里收掉
         ctx.state.currentChatTabs = myTabs;
+        await closePreviousChatTabs(previousTabs, tabId).catch(() => 0);
 
         lines.push(`✅ 已选定对话框：${fields('岗位', jobName, '公司', chat.company, 'HR', chat.hrName || '?')}`);
         lines.push(`岗位链接 ${jobLinkShort(job)}`);
+        if (surface === 'chat' && !chat.hrName) {
+          lines.push('⚠️ 没读到 HR 名字（详情页和页面会话头都没有）—— 之后「发消息」「发附件简历」会被拦下，先确认页面正常。');
+        }
         if (依据 && 依据 !== '岗位链接') {
           lines.push(`（这个岗位是按${依据}找到的 —— 确认一下是不是你要的那个）`);
         }
@@ -341,7 +375,7 @@ export const selectChat: ToolDef<SelectChatArgs> = {
         //   「之前就聊过」只在**真的**聊过时出现（按钮=继续沟通）；
         //   本次新建的会话要明说是**本次新建**，且强调一条消息都没发。
         if (alreadyTalked) {
-          lines.push('（之前就聊过 —— 记录里能看到聊到哪了）');
+          lines.push('（之前就聊过 —— 要看聊到哪了调「看聊天记录」）');
         } else if (本次新建会话) {
           lines.push(
             '（之前没聊过 —— 本次已点「立即沟通」**新建**了这个会话，**一条消息都还没发**。' +
@@ -352,17 +386,7 @@ export const selectChat: ToolDef<SelectChatArgs> = {
           lines.push('（之前没聊过 —— 本次没有发出任何消息）');
         }
         lines.push('');
-        lines.push(`—— 最近的聊天记录（${msgs.length} 条）——`);
-        if (msgs.length) {
-          // ⚠️ 顺序与 read_chat 保持一致（旧→新，测试组 D 报的 P6）
-          for (const m of msgs) {
-            lines.push(`${m.who}${m.time ? `（${m.time}）` : ''}：${m.text}`);
-          }
-        } else {
-          lines.push('（还没有聊天记录 —— 全新会话）');
-        }
-        lines.push('');
-        lines.push('之后的「写招呼语」「发消息」「发附件简历」都针对这个对话框。');
+        lines.push('之后的「发消息」「发附件简历」都针对这个对话框。要聊天记录就调「看聊天记录」。');
         return trim(lines.join('\n'));
       } catch (e) {
         // 选定失败 → 自己开的页收掉，别泄漏

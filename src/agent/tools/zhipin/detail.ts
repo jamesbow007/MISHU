@@ -15,7 +15,7 @@ import { detailUrl } from '../../../api/greet.js';
 import type { Job } from '../../../api/jobs.js';
 import { closeTabs, closeTabsOpenedSince, runPageFnFull, tabIdsSnapshot } from '../../../api/page-transport.js';
 import { sleep } from '../../../api/util.js';
-import { fields, jobLink, jobLinkOf, trim } from '../format.js';
+import { fields, jobLinkOf, trim } from '../format.js';
 import type { SearchEntry, ToolDef, ToolContext } from '../types.js';
 
 /**
@@ -114,7 +114,7 @@ export async function resolveJob(
         job: null,
         reason:
           '岗位链接无效 —— 需要形如 https://www.zhipin.com/job_detail/{id}.html?securityId=… 的完整链接。' +
-          '搜索/评估/看聊天记录的返回里都带这个链接。',
+          '搜索/推荐/看聊天记录的返回里都带这个链接。',
       };
     }
     ctx.state.jobMatch = { 依据: '岗位链接' };
@@ -165,13 +165,7 @@ export async function resolveJob(
   return { job: null, reason: '需要一个岗位链接，或岗位名（来自最近一次「搜索岗位」的结果）。' };
 }
 
-/**
- * 读一个岗位的详情：开页 → 轮询到 JD 出现 → 关页。
- *
- * ⚠️ **这是共享的底层** —— 「看岗位详情」和「写招呼语」都要它，
- *    所以读到的结果会存进 `ctx.state.lastDetail`，
- *    后一个工具直接用，不必再开一次页。
- */
+/** 读一个岗位的详情：开页 → 轮询到 JD 出现 → 关页。 */
 export async function readJobDetail(job: Job, ctx: ToolContext): Promise<JobDetail> {
   ctx.status('打开岗位详情…');
 
@@ -231,8 +225,6 @@ export async function readJobDetail(job: Job, ctx: ToolContext): Promise<JobDeta
     captcha: !!d.captcha,
   };
 
-  // ★ 存进共享状态 —— 「写招呼语」要 JD 时直接用，不必再开一次页
-  ctx.state.lastDetail = { ...detail, link: jobLink(job) };
   return detail;
 }
 
@@ -264,15 +256,16 @@ export function emptyJob(jobId: string, securityId: string, lid: string, company
 export const viewJobDetail: ToolDef<DetailArgs> = {
   name: 'view_job_detail',
   label: '看岗位详情',
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   description:
     '看一个岗位的完整信息：职位描述（JD）全文、薪资、城市、经验、学历、福利、HR 名字头衔和活跃度、' +
     '公司真名。**判断一个岗位值不值得投之前必须调这个** —— 列表里没有 JD，' +
     '而且列表里的公司名是脱敏的（「某知名互联网公司」），只有详情页给真名。' +
-    '入参只收**岗位链接**（搜索/评估/看聊天记录的返回里都有）。',
+    '入参只收**岗位链接**（搜索/推荐/看聊天记录的返回里都有）。',
   parameters: {
     type: 'object',
     properties: {
-      岗位链接: { type: 'string', description: '岗位详情页链接（从「搜索岗位」「评估岗位匹配度」「看聊天记录」的返回里拿）' },
+      岗位链接: { type: 'string', description: '岗位详情页链接（从「搜索岗位」「看聊天记录」的返回里拿）' },
     },
     required: ['岗位链接'],
     additionalProperties: false,
@@ -284,7 +277,7 @@ export const viewJobDetail: ToolDef<DetailArgs> = {
     if (!p.jobId) {
       return (
         '岗位链接无效 —— 需要形如 https://www.zhipin.com/job_detail/{id}.html?securityId=… 的完整链接。' +
-        '搜索/评估/看聊天记录的返回里都带这个链接。'
+        '搜索/推荐/看聊天记录的返回里都带这个链接。'
       );
     }
     const job = emptyJob(p.jobId, p.securityId, p.lid, '');

@@ -8,7 +8,6 @@
     "node": ">=20"
   },
   "scripts": {
-    "dev": "tsx src/index.ts",
     "probe": "tsx src/scripts/probe-messages.ts",
     "unread": "tsx src/scripts/read-unread.ts",
     "greeting": "tsx src/scripts/read-greeting.ts",
@@ -25,7 +24,8 @@
     "watch:stop": "tsx src/scripts/watch.ts --stop",
     "watch:status": "tsx src/scripts/watch.ts --status",
     "greet": "tsx src/scripts/greet.ts",
-    "mcp": "tsx src/mcp/server.ts"
+    "mcp": "tsx src/mcp/server.ts",
+    "mcp:selftest": "tsx src/scripts/mcp-selftest.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

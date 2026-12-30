@@ -124,6 +124,7 @@ const LABEL_IDS: Record<string, number> = {
 export const viewConversations: ToolDef<ConvListArgs> = {
   name: 'view_conversations',
   label: '看会话列表',
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   description:
     '看和 HR 的会话列表（用户问「谁找我聊了」「有没有没回的」「最近谁联系我了」时用）。' +
     '每条给出：HR 名字、公司、职位、状态（待回复/沟通中/简历已发/面试过期/要微信…）、最后一条消息和时间。' +
@@ -235,6 +236,7 @@ export interface ReadChatArgs {
 export const readChat: ToolDef<ReadChatArgs> = {
   name: 'read_chat',
   label: '看聊天记录',
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   description:
     '看某个会话的完整聊天记录（要回复之前必须先看 —— 你得知道对方说了什么）。' +
     '返回每条消息的时间、发送方（我/HR）和原文。',
@@ -244,9 +246,14 @@ export const readChat: ToolDef<ReadChatArgs> = {
       会话key: { type: 'string', description: '会话 key，取自「看会话列表」的返回' },
       最多几条: { type: 'number', description: '最多返回几条，默认 50' },
     },
+    required: ['会话key'],
     additionalProperties: false,
   },
   handler: async (args, ctx) => {
+    // ★ schema 里已声明 required；这里再兜一道 —— 有的客户端不校验，漏参就别白跑一次会话列表
+    if (!args.会话key) {
+      return '要「会话key」才能看聊天记录 —— 先调「看会话列表」（view_conversations）拿 key。';
+    }
     const client = await createBrowserClient();
     const limit = Math.max(1, Number(args.最多几条 ?? 50));
 

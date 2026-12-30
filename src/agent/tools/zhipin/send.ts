@@ -2,7 +2,7 @@
  * 「发消息」—— 往**当前对话框**发送一段文本。
  *
  * ★ **通用原语，跟打招呼场景无关**：发什么内容是调用方的事，
- *   这个工具不生成、不改写文案（写文案是「写招呼语」的事）。
+ *   这个工具不生成、不改写文案（文案由调用方自己准备）。
  *
  * ★ 定位不在这里 —— 用「选定对话框」选好，这里只管发。
  *   发送前先验活：对话框的标签页没了 / 输入框不可见 → 明确报错，
@@ -19,16 +19,56 @@ import type { ToolDef, ToolContext } from '../types.js';
 import { currentChat, type CurrentChat } from './select.js';
 import { listMessages, listSessions } from '../../../api/messages.js';
 
-/** 验活：当前对话框还活着吗（标签页在、输入框可用）—— 「发附件简历」也用 */
+/** 名字宽松比对：去掉所有空白后互相包含即算同一个人（会话头常带空格/换行/后缀） */
+function sameName(a: string, b: string): boolean {
+  const x = a.replace(/\s+/g, '');
+  const y = b.replace(/\s+/g, '');
+  return x.includes(y) || y.includes(x);
+}
+
+/**
+ * 验活：当前对话框还活着吗（标签页在、输入框可用、**会话头还是选定的那个人**）—— 「发附件简历」也用。
+ *
+ * ★ `nameCheck` 告诉调用方「身份核对到什么程度」：
+ *   ok = 会话头名字和选定时对得上；
+ *   mismatch = 对不上（**已拦**）；
+ *   unreadable = 有一边读不到名字，**没法证明还是选定的那个人 → 同样拦下**（2026-12-30 决定：
+ *               发错人比发不出去严重得多，读不到就不冒这个险）；
+ *   n/a = 打招呼弹窗形态，本来就没有会话头可核对（弹窗绑在岗位详情页上，不拦）。
+ */
 export async function chatAlive(
   chat: CurrentChat,
-): Promise<{ alive: boolean; detail: string }> {
+): Promise<{ alive: boolean; detail: string; nameCheck?: 'ok' | 'mismatch' | 'unreadable' | 'n/a' }> {
   if (!chat.tabId) return { alive: false, detail: '对话框没有关联的标签页。' };
   if (chat.surface === 'chat') {
     const st: any = await runPageFn('chat', { mode: 'state' }, { tabId: chat.tabId, keep: true, timeoutMs: 10_000 }).catch(() => null);
     if (!st) return { alive: false, detail: '对话框的标签页不在了（可能被关掉）。' };
     if (!st.boxVisible) return { alive: false, detail: '输入框不可见（会话没打开）。' };
-    return { alive: true, detail: '' };
+    // ★★ 防串会话 —— 发错人的最后一道闸：会话头现在显示的人，必须还是选定时的那个 HR。
+    //    「选定对话框」时核对过一次，但选定之后会话可能被切走 / 页面自己跳转，
+    //    只查「输入框可见」查不出这种事，消息会直接发到别人那儿。
+    const convName = String(st.convName ?? '').trim();
+    const want = String(chat.hrName ?? '').trim();
+    if (!want || !convName) {
+      // ★ 读不到名字 → 没法证明「现在这个会话还是选定的那个人」→ **硬拦**（不发）。
+      //   正常情况下选定时会把页面会话头的名字记进 chat.hrName，这里读不到说明
+      //   页面结构变了 / 会话异常 —— 这种时候盲发可能发到别人那儿。
+      return {
+        alive: false,
+        nameCheck: 'unreadable',
+        detail:
+          `读不到会话头名字（${!want ? '选定时没记下 HR 名字' : '页面上读不到会话头'}），` +
+          '没法确认当前会话还是选定的那个 —— 不冒发错人的险。',
+      };
+    }
+    if (!sameName(convName, want)) {
+      return {
+        alive: false,
+        nameCheck: 'mismatch',
+        detail: `会话头现在显示的是「${convName}」，不是选定的「${want}」—— 会话可能被切走了。`,
+      };
+    }
+    return { alive: true, detail: '', nameCheck: 'ok' };
   }
   // greet 弹窗
   const gs: any = await runPageFn('greet', { mode: 'state' }, { tabId: chat.tabId, keep: true, timeoutMs: 10_000 }).catch(() => null);
@@ -125,20 +165,22 @@ export interface SendMessageArgs {
 export const sendMessage: ToolDef<SendMessageArgs> = {
   name: 'send_message',
   label: '发消息',
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   description:
     '往**当前对话框**发送一段文本消息。**消息一旦发出无法撤回。**' +
-    '需要先用「选定对话框」选好对象；消息内容原样发出 —— 这个工具不生成、不改写文案（写文案用「写招呼语」）。' +
+    '需要先用「选定对话框」选好对象；消息内容原样发出 —— 这个工具不生成、不改写文案（文案由调用方自己准备）。' +
     '跟打招呼场景无关：任何要往对话框发文字的事都用它。',
   parameters: {
     type: 'object',
     properties: {
       消息内容: { type: 'string', description: '消息正文，原样发出（必填；BOSS 上限 300 字符）' },
     },
+    required: ['消息内容'],
     additionalProperties: false,
   },
   handler: async (args, ctx) => {
     const text = String(args.消息内容 ?? '').trim();
-    if (!text) return '消息内容是空的 —— 没有要发的话。';
+    if (!text) return '没给「消息内容」（必填）—— 没有要发的话。**没有发出任何消息。**';
     if (text.length > 300) return `消息超长（BOSS 上限 300 字符，当前 ${text.length}）。`;
 
     const { chat, error } = currentChat(ctx);
@@ -153,7 +195,8 @@ export const sendMessage: ToolDef<SendMessageArgs> = {
     ctx.status('检查对话框…');
     const alive = await chatAlive(chat);
     if (!alive.alive) {
-      lines.push(`❌ 对话框已失效：${alive.detail}`);
+      const 原因 = alive.nameCheck === 'unreadable' ? '身份没法核对' : '对话框已失效';
+      lines.push(`❌ ${原因}：${alive.detail}`);
       lines.push('');
       lines.push('**没有发出任何消息。** 重新调「选定对话框」再发。');
       return trim(lines.join('\n'));

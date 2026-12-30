@@ -80,6 +80,63 @@ npm run greet                  # 实跑，常驻，Ctrl+C 停
 
 ---
 
+## MCP 接入（可选）
+
+项目内置一个 MCP server（stdio），把 `src/agent/tools/` 里的 9 个原子工具暴露给 Claude Code 等 MCP 客户端；
+工具实现只有一份，MCP 层只做协议翻译。
+
+前提：Chrome 已加载 `extension/` 扩展并登录 zhipin —— 工具通过扩展在页面里执行。
+
+### 启动方式
+
+**不用手动启动** —— MCP 客户端会照下面的配置自己拉起这个 server。
+
+```bash
+npm run mcp   # 仅用于排查：确认进程能起来（起来后它安静等 stdin，Ctrl+C 退出）
+```
+
+在 MCP 客户端（以项目根 `.mcp.json` 为例）里配置 stdio 启动：
+
+```json
+{
+  "mcpServers": {
+    "mishu": {
+      "command": "node",
+      "args": [
+        "<项目绝对路径>/node_modules/tsx/dist/cli.mjs",
+        "<项目绝对路径>/src/mcp/server.ts"
+      ]
+    }
+  }
+}
+```
+
+### 工具清单（9 个）
+
+| 类别 | 工具 | 说明 |
+|---|---|---|
+| 只读 | `read_resume`、`search_jobs`、`view_recommended_jobs`、`view_job_detail`、`view_conversations`、`read_chat` | 查询（读在线简历 / 岗位 / 会话），不修改平台状态 |
+| 定位 | `select_chat` | 打开并选定当前对话框（后续写操作的目标） |
+| 不可逆写 | `send_message`、`send_resume` | 发出后无法撤回，调用前必须先向用户确认 |
+
+MCP 的 `annotations` 会标出 `readOnlyHint` / `destructiveHint`：
+`send_message`、`send_resume` 是 `destructiveHint: true`，客户端应在执行前让用户确认；其余工具为只读或非破坏性操作。
+
+### 行为与调参
+
+- 日志全部走 stderr（stdout 是 MCP 协议通道）。
+- 工具调用全局串行执行（避免页面竞态）；单次工具结果最多 6000 字。
+- 环境变量：`MISHU_MCP_PREFLIGHT_MS`（扩展预检窗口，默认 6000）、
+  `MISHU_MCP_TOOL_TIMEOUT_MS`（客户端侧兜底超时，默认 60000）、
+  `MISHU_MCP_SKIP_PREFLIGHT=1`（调试时跳过扩展预检）。
+
+### 自测
+
+```bash
+npm run mcp:selftest   # 离线：校验工具注册表 + MCP listTools / 注解 / 未知工具错误路径（不需要扩展）
+npm run verify         # 实连：调用真实只读工具（需要 Chrome + 扩展 + 已登录）
+```
+
 ## 配置
 
 没有配置文件就全用默认值。想改就在 `data/greet-config.json` 写一个 JSON：

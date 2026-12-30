@@ -168,11 +168,14 @@ export interface SearchArgs {
   公司行业?: string;
   公司规模?: string;
   第几页?: number;
+  /** 最多返回几条（一页最多 30 条） */
+  最多几个?: number;
 }
 
 export const searchJobs: ToolDef<SearchArgs> = {
   name: 'search_jobs',
   label: '搜索岗位',
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   description:
     '按关键词和条件搜索岗位（用户说「找个上海的 Agent 岗，30K 以上」时用这个）。' +
     '条件都可留空，留空=不限。返回岗位名、薪资、城市、经验、学历、公司、行业、规模和详情链接。' +
@@ -188,6 +191,7 @@ export const searchJobs: ToolDef<SearchArgs> = {
       公司行业: { type: 'string', description: '如「互联网」「人工智能」' },
       公司规模: { type: 'string', description: '如「1000-9999人」' },
       第几页: { type: 'number', description: '页码，从 1 开始，默认 1' },
+      最多几个: { type: 'number', description: '最多返回几条，默认 30（这一页的全部）；结果太长被截断时调小它' },
     },
     additionalProperties: false,
   },
@@ -282,6 +286,16 @@ const query: Record<string, string> = {
       );
     }
 
-    return trim(jobList(jobs, { total, hasMore: !!res?.zpData?.hasMore, note: notes.join(' ') }));
+    // ★ 条数上限 —— 一页 30 条实测能到 17000+ 字，会被 6000 字上限腰斩；给个能调小的旋钮。
+    //   ⚠️ 缓存进 searchHistory 的仍是**整页**（按岗位名反查不能因为显示条数少就找不到）。
+    const limit = Math.max(1, Number(args.最多几个 ?? 30));
+    const shown = jobs.slice(0, limit);
+    if (shown.length < jobs.length) {
+      notes.push(
+        `（这一页取到 ${jobs.length} 条，只显示前 ${shown.length} 条 —— 要更多就调大「最多几个」或翻页）`,
+      );
+    }
+
+    return trim(jobList(shown, { total, hasMore: !!res?.zpData?.hasMore, note: notes.join(' ') }));
   },
 };
