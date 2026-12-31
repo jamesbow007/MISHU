@@ -161,7 +161,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 }
 
 const server = new Server(
-  { name: 'mishu', version: '0.3.1' },
+  { name: 'mishu', version: '0.4.0' },
   { capabilities: { tools: {} } },
 );
 
