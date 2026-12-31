@@ -85,6 +85,13 @@ export interface ToolDef<P = any> {
   description: string;
   /** JSON Schema —— 模型按这个填参数 */
   parameters: Record<string, unknown>;
+  /**
+   * 这个工具要不要浏览器扩展（默认 true）。
+   *
+   * 纯读本地文件 / 只起进程的工具体不该走扩展预检 —— 没开浏览器时预检会白等几秒，
+   * 然后报「扩展没连上」，把一个本来能用的工具说成不可用。
+   */
+  needsBrowser?: boolean;
   handler: (args: P, ctx: ToolContext) => Promise<string>;
 }
 

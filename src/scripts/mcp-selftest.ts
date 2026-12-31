@@ -51,6 +51,7 @@ const READ_ONLY_TOOLS = [
   'view_job_detail',
   'view_conversations',
   'read_chat',
+  'greet_status',
 ];
 for (const name of READ_ONLY_TOOLS) {
   const t = byName.get(name);
@@ -68,7 +69,7 @@ check(
 );
 
 /* 不可逆写类：发出无法撤回 */
-for (const name of ['send_message', 'send_resume']) {
+for (const name of ['send_message', 'send_resume', 'run_greet']) {
   const t = byName.get(name);
   check(
     t?.annotations.readOnlyHint === false &&

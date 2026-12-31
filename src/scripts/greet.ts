@@ -14,13 +14,21 @@ import { DATA_DIR, loadLlmConfig, llmMissingHint, type LlmConfig } from '../api/
 import { judgeJobs, type Judgement } from '../api/match.js';
 import { closeTabs, closeTabsOpenedSince, tabIdsSnapshot, type TabSnapshot } from '../api/page-transport.js';
 import { profileSignature, readMyProfile } from '../api/resume.js';
-import { sleep } from '../api/util.js';
+import { sleep, sleepUnless } from '../api/util.js';
 
 const LOG_FILE = path.join(DATA_DIR, 'greet.log');
 const EXPECT_CACHE_FILE = path.join(DATA_DIR, 'greet-expects.json');
 /** 期望项接口失败时，最多沿用多久前的缓存 */
 const EXPECT_FALLBACK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const LOCK_FILE = path.join(DATA_DIR, 'greet.lock');
+/** 停止请求文件 —— 「停止主动打招呼」工具写它，greet 在**两次招呼之间**看到就收工 */
+const STOP_FILE = path.join(DATA_DIR, 'greet.stop');
+/** 就绪标记 —— greet 过了「配好模型 + 等到浏览器扩展」两关才写，内容是它的 pid（「启动主动打招呼」等它来确认真起来了） */
+const READY_FILE = path.join(DATA_DIR, 'greet.ready');
+/** 本次运行**实际生效**的配置 —— 「查打招呼进度」据此显示（覆盖值只在进程里，配置文件里没有） */
+const RUN_FILE = path.join(DATA_DIR, 'greet-run.json');
+/** 日志超过这个大小，就在**刚拿到锁**时轮转一次 */
+const LOG_MAX_BYTES = 20 * 1024 * 1024;
 /** 平台把整条路拦死的失败 —— 遇到就收工，不拿下一个岗位去白烧模型调用 */
 const BLOCKING_STEPS = new Set(['quota-exhausted', 'notice-blocked', 'captcha']);
 /** 连续这么多次没发出去就收工（平台多半在限流） */
@@ -222,6 +230,12 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
   }
 
   for (const job of todo) {
+    // ★ 停止请求：只在**两次招呼之间**收工，绝不打断正在发的那一条
+    if (stopRequested()) {
+      log('\n⛔ 收到停止请求（data/greet.stop）—— 本轮到此为止');
+      stopAll = '收到停止请求';
+      break;
+    }
     if (dailyLeft() <= 0) { log(`\n今天已经打了 ${sentToday(state)} 个招呼（上限 ${cfg.dailyLimit}），收工。`); break; }
     if (platformExhausted(state, true)) { stopAll = PLATFORM_WIPED; break; }
     if (sentCount >= limit && limit > 0) { log(`\n达到本轮上限 ${limit} 个，收工。`); break; }
@@ -263,7 +277,7 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
       if (r.error) { log(`  ⚠️ 模型没给出结论（${r.reason}）—— 不缓存，下轮再问`); currentPage = null; continue; }
       j = r;
       cache[job.jobId] = { at: Date.now(), jobName: job.name, company: job.company, worth: r.worth, score: r.score, reason: r.reason, greeting: r.greeting, profileSig: sig };
-      saveJudgeCache(cache); // 判完即落盘，防 Ctrl+C 丢失
+      if (!opts.dryRun) saveJudgeCache(cache); // 判完即落盘，防 Ctrl+C 丢失（干跑不写：免得干跑写的开场白被后面的真跑原样发出去）
     }
     if (!j) continue;
 
@@ -280,7 +294,15 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
       if (elapsed < target) {
         const wait = target - elapsed;
         if (opts.dryRun) log(`  [干跑] 距上次招呼 ${elapsed} 秒，真实发送时会再等 ${wait} 秒`);
-        else { log(`  …距上次招呼 ${elapsed} 秒，再等 ${wait} 秒`); await sleep(wait * 1000); }
+        else {
+          log(`  …距上次招呼 ${elapsed} 秒，再等 ${wait} 秒`);
+          // ★ 等待期可随时安全中断：这条还没发，停下不浪费 —— 开场白已落盘缓存，下次跑会复用
+          if (await sleepUnlessStopped(wait * 1000)) {
+            log('\n⛔ 收到停止请求（data/greet.stop）—— 这条不发了，本轮到此为止');
+            stopAll = '收到停止请求（等待期中断）';
+            break;
+          }
+        }
       }
     }
     if (opts.dryRun) { sentCount++; currentPage = null; lastGreetAt = Date.now(); continue; }
@@ -334,7 +356,7 @@ async function runRound(cfg: GreetConfig, llm: LlmConfig, opts: RoundOpts) {
     if (stopAll) break;
   }
 
-  saveJudgeCache(cache); saveGreetState(state);
+  if (!opts.dryRun) saveJudgeCache(cache); saveGreetState(state);
   await cleanupRoundTabs();
   mem('轮末');
   log(`\n本轮结束：候选 ${kept.length} 个，实际处理 ${judged + skipped} 个（问模型 ${judged}、命中缓存 ${skipped}），值得投 ${worthCount} 个，` +
@@ -369,17 +391,108 @@ function acquireLock(): boolean {
   fs.writeFileSync(LOCK_FILE, String(process.pid));
   return true;
 }
-function releaseLock(): void { try { fs.unlinkSync(LOCK_FILE); } catch { /* ignore */ } }
+function releaseLock(): void {
+  // ★ 只清**自己**持有的锁：异常退出路径（没配模型、bridge.start 抛错）也会走到这里，
+  //   万一锁已经被别的事拿走，盲删会放两个 greet 同时跑。
+  let mine = false;
+  try { mine = fs.readFileSync(LOCK_FILE, 'utf8').trim() === String(process.pid); } catch { /* 没有锁 */ }
+  if (!mine) return;
+  try { fs.unlinkSync(LOCK_FILE); } catch { /* ignore */ }
+  // 停止请求也一并清掉 —— 否则残留的 stop 文件会让下一次运行一上来就收工
+  try { fs.unlinkSync(STOP_FILE); } catch { /* ignore */ }
+  try { fs.unlinkSync(READY_FILE); } catch { /* ignore */ }
+  try { fs.unlinkSync(RUN_FILE); } catch { /* ignore */ }
+}
+
+/** 日志轮转：只在**刚拿到锁**时做一次 —— 中途换文件会把「查打招呼进度」的行号计数弄断 */
+function rotateLogIfNeeded(): void {
+  try {
+    const st = fs.statSync(LOG_FILE);
+    if (st.size <= LOG_MAX_BYTES) return;
+    fs.renameSync(LOG_FILE, LOG_FILE + '.1'); // 覆盖更早的那一份
+  } catch { /* 没有日志 / 被别的进程占用：照旧继续追加 */ }
+}
+
+/** 把本次运行**实际生效**的配置写下来 —— 「查打招呼进度」据此显示，而不是显示配置文件里的值 */
+function writeRunInfo(cfg: GreetConfig, opts: { dryRun: boolean; once: boolean; limit: number }): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const info = {
+      pid: process.pid,
+      at: new Date().toISOString(),
+      mode: opts.dryRun ? 'dry-run' : opts.once ? 'once' : 'daemon',
+      limit: opts.limit > 0 ? opts.limit : cfg.perRound,
+      dailyLimit: cfg.dailyLimit,
+      intervalMinSec: cfg.intervalMinSec,
+      intervalMaxSec: cfg.intervalMaxSec,
+      roundGapSec: cfg.roundGapSec,
+      cooldownDays: cfg.cooldownDays,
+      candidates: cfg.candidates,
+      pages: cfg.pages,
+    };
+    fs.writeFileSync(RUN_FILE, JSON.stringify(info), 'utf8');
+  } catch { /* 写不了就算了：只是状态显示退回配置文件 */ }
+}
+
+/** 写就绪标记 —— 只有过了「配好模型 + 等到浏览器扩展」才会走到这里 */
+function markReady(): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(READY_FILE, String(process.pid), 'utf8');
+  } catch { /* 写不了就算了：只是让「启动主动打招呼」多等一会儿 */ }
+}
+
+/** 有人请求停止吗（「停止主动打招呼」工具会写 data/greet.stop） */
+function stopRequested(): boolean {
+  try { return fs.existsSync(STOP_FILE); } catch { return false; }
+}
+
+/**
+ * 等 ms 毫秒，期间每 250ms 看一眼停止请求 —— 被打断返回 true。
+ *
+ * ★ 招呼间隔和轮间休眠都用它：等待多长由配置决定（可能远大于「停止主动打招呼」的等待上限），
+ *   不可中断的话，叫停必然超时、只能被强制结束。
+ */
+const sleepUnlessStopped = (ms: number): Promise<boolean> => sleepUnless(ms, stopRequested);
 
 async function main() {
   process.env.BOSS_ZHIPIN_QUIET_DIAG = '1';
+  // 上一次运行可能留下停止请求（崩溃时来不及清）—— 新一轮开始前先清掉
+  try { fs.unlinkSync(STOP_FILE); } catch { /* 没有就没有 */ }
+  try { fs.unlinkSync(READY_FILE); } catch { /* 没有就没有 */ }
   if (!acquireLock()) { console.error('❌ 已经有一个 greet 在跑（data/greet.lock）—— 同跑两个会用旧状态互相覆盖记录。'); process.exit(1); }
+  // 锁到手了：现在动日志和本次运行信息是安全的（不会碰别人正在写的那份）
+  rotateLogIfNeeded();
+  try { fs.unlinkSync(RUN_FILE); } catch { /* 上一次运行留下的 */ }
 
   const dryRun = has('--dry-run'), once = has('--once');
   const limit = num('--limit', 0);
-  const cfg = loadGreetConfig();
+
+  /**
+   * 本次运行的覆盖项（「启动主动打招呼」工具传的）。
+   * ⚠️ 用**允许 0** 的解析 —— dailyLimit / perRound 里 0 = 不限，是合法值。
+   */
+  const overrides: Partial<GreetConfig> = {};
+  const num0 = (f: string): number | undefined => {
+    const i = argv.indexOf(f);
+    if (i < 0) return undefined;
+    const n = Number(argv[i + 1]);
+    return Number.isFinite(n) && n >= 0 ? n : undefined;
+  };
+  const override = (flag: string, key: keyof GreetConfig) => {
+    const v = num0(flag);
+    if (v !== undefined) (overrides as Record<string, number>)[key as string] = v;
+  };
+  override('--interval-min', 'intervalMinSec');
+  override('--interval-max', 'intervalMaxSec');
+  override('--daily-limit', 'dailyLimit');
+  override('--candidates', 'candidates');
+  override('--round-gap', 'roundGapSec');
+  override('--cooldown-days', 'cooldownDays');
+  override('--pages', 'pages');
+  const cfg: GreetConfig = { ...loadGreetConfig(), ...overrides };
   const llm = loadLlmConfig();
-  if (!llm) { console.error('❌ 没配大模型。\n' + llmMissingHint()); process.exit(1); }
+  if (!llm) { console.error('❌ 没配大模型。\n' + llmMissingHint()); releaseLock(); process.exit(1); }
 
   const d = new Date();
   log('════ 主动打招呼 ════');
@@ -390,6 +503,7 @@ async function main() {
   if (limit > 0) log(`  本轮上限: ${limit} 个`);
   log(`  打招呼间隔: ${cfg.intervalMinSec}~${cfg.intervalMaxSec} 秒`);
   log(`  今日上限 : ${cfg.dailyLimit || '不限'}`);
+  if (Object.keys(overrides).length) log(`  本次覆盖: ${JSON.stringify(overrides)}`);
 
   await bridge.start();
   if (!(await waitForExtension(15_000))) {
@@ -398,7 +512,11 @@ async function main() {
     return;
   }
 
+  // ★ 就绪标记：模型配置、浏览器扩展都通了 —— 「启动主动打招呼」等到这个文件才敢说「起来了」
+  markReady();
+
   const opts: RoundOpts = { dryRun, limit };
+  writeRunInfo(cfg, { dryRun, once, limit });
   const safeRound = async () => {
     try { await runRound(cfg, llm, opts); }
     catch (e) { log('❌ 本轮出错：' + (e as Error).message); }
@@ -426,6 +544,8 @@ async function main() {
 
   for (;;) {
     await safeRound();
+    // 轮间也可能才收到停止请求（这一轮没岗位可处理时，循环里的检查碰不到）
+    if (!stopAll && stopRequested()) stopAll = '收到停止请求（data/greet.stop）';
     if (stopAll) {
       log(`\n⛔ ${stopAll}`);
       log('（本次运行到此为止 —— 不再开下一轮）');
@@ -436,8 +556,17 @@ async function main() {
     }
     const wait = Math.max(60, cfg.roundGapSec || cfg.intervalMaxSec);
     log(`\n（${wait} 秒后开始下一轮）`);
-    await sleep(wait * 1000);
+    // ★ 轮间休眠同样可中断 —— 否则叫停时它要睡满这一整段
+    if (await sleepUnlessStopped(wait * 1000)) {
+      stopAll = '收到停止请求（轮间休眠中断）';
+      log(`\n⛔ ${stopAll}`);
+      log('（本次运行到此为止 —— 不再开下一轮）');
+      await cleanupRoundTabs().catch(() => {});
+      await bridge.stop().catch(() => {});
+      releaseLock();
+      return;
+    }
   }
 }
 
-main().catch((e) => { console.error('❌', (e as Error).message); process.exit(1); });
+main().catch((e) => { console.error('❌', (e as Error).message); releaseLock(); process.exit(1); });

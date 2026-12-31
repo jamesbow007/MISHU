@@ -194,11 +194,15 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   log(`调用 ${tool.name}(${tool.label})`, JSON.stringify(args).slice(0, 200));
 
   // ★ 串行执行 —— 详见上面 serialize() 的说明
-  return serialize(async () => {
+  // ★ 纯本地工具（needsBrowser === false，就是 greet 三件套）**不排队**：它们不碰页面，
+  //   而 stop_greet 要是排在一次 60 秒的浏览器调用后面，客户端 75 秒超时先到，
+  //   用户只看到一句「工具超时」，根本不知道到底停没停。
+  const run = async () => {
     // ★ 预检：扩展连上了吗？连不上就别进工具了 —— 进去了也是干等超时
     //   （MISHU_MCP_SKIP_PREFLIGHT=1 可跳过 —— 调试/自测用，
     //     跳过后工具照样会失败，只是失败得更慢，没有别的含义）
-    if (!process.env.MISHU_MCP_SKIP_PREFLIGHT) {
+    // ★ 纯本地工具（读文件 / 起进程）不走预检 —— 没开浏览器时它们照样能用
+    if (!process.env.MISHU_MCP_SKIP_PREFLIGHT && tool.needsBrowser !== false) {
       const notReady = await ensureExtension();
       if (notReady) {
         return { content: [{ type: 'text' as const, text: notReady }], isError: true };
@@ -235,7 +239,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         isError: true,
       };
     }
-  });
+  };
+  return tool.needsBrowser === false ? run() : serialize(run);
 });
 
 /* ── 起服务 ── */

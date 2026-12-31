@@ -18,6 +18,9 @@ import { sendMessage } from './zhipin/send.js';
 import { sendResume } from './zhipin/resume-send.js';
 import { selectChat } from './zhipin/select.js';
 import { searchJobs } from './zhipin/search.js';
+import { runGreet } from './zhipin/greet-run.js';
+import { greetStatus } from './zhipin/greet-status.js';
+import { stopGreet } from './zhipin/greet-stop.js';
 import type { ToolDef } from './types.js';
 
 export const ZHIPIN_TOOLS: ToolDef[] = [
@@ -37,6 +40,10 @@ export const ZHIPIN_TOOLS: ToolDef[] = [
   sendMessage,
   // ⑧ 投附件简历（前置：双方交流过；zhipin 机制，工具层硬拦）
   sendResume,
+  // ⑨ 自动化：起一个独立的 greet 进程（不可逆 —— 它会真的打招呼）+ 只读进度查询
+  runGreet,
+  greetStatus,
+  stopGreet,
 ];
 
 export function getTool(name: string): ToolDef | undefined {
@@ -66,5 +73,5 @@ export function toolLabels(): string[] {
   return ZHIPIN_TOOLS.map((t) => t.label);
 }
 
-export { readResume, searchJobs, viewRecommendedJobs, viewJobDetail, viewConversations, readChat, selectChat, sendMessage, sendResume };
+export { readResume, searchJobs, viewRecommendedJobs, viewJobDetail, viewConversations, readChat, selectChat, sendMessage, sendResume, runGreet, greetStatus, stopGreet };
 export type { ToolDef, ToolContext } from './types.js';

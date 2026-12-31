@@ -82,7 +82,7 @@ npm run greet                  # 实跑，常驻，Ctrl+C 停
 
 ## MCP 接入（可选）
 
-项目内置一个 MCP server（stdio），把 `src/agent/tools/` 里的 9 个原子工具暴露给 Claude Code 等 MCP 客户端；
+项目内置一个 MCP server（stdio），把 `src/agent/tools/` 里的 12 个工具暴露给 Claude Code 等 MCP 客户端；
 工具实现只有一份，MCP 层只做协议翻译。
 
 前提：Chrome 已加载 `extension/` 扩展并登录 zhipin —— 工具通过扩展在页面里执行。
@@ -111,13 +111,16 @@ npm run mcp   # 仅用于排查：确认进程能起来（起来后它安静等 
 }
 ```
 
-### 工具清单（9 个）
+### 工具清单（12 个）
 
 | 类别 | 工具 | 说明 |
 |---|---|---|
 | 只读 | `read_resume`、`search_jobs`、`view_recommended_jobs`、`view_job_detail`、`view_conversations`、`read_chat` | 查询（读在线简历 / 岗位 / 会话），不修改平台状态 |
 | 定位 | `select_chat` | 打开并选定当前对话框（后续写操作的目标） |
 | 不可逆写 | `send_message`、`send_resume` | 发出后无法撤回，调用前必须先向用户确认 |
+| 自动化（不可逆写） | `run_greet` | 在后台起一个独立的 greet 进程（主动打招呼，默认常驻多轮）；入参只覆盖本次运行，不改配置文件 |
+| 自动化（只读） | `greet_status` | 查 greet 进度：进程在不在、今日已打招呼/上限、平台额度、日志尾部（可按行号增量轮询） |
+| 自动化（控制） | `stop_greet` | 停掉后台 greet：先请求它在两次招呼之间优雅收工，等不到再强制结束 |
 
 MCP 的 `annotations` 会标出 `readOnlyHint` / `destructiveHint`：
 `send_message`、`send_resume` 是 `destructiveHint: true`，客户端应在执行前让用户确认；其余工具为只读或非破坏性操作。
